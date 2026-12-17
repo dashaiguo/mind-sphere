@@ -1,0 +1,221 @@
+import { create } from 'zustand';
+import { nanoid } from 'nanoid';
+import type { IdeaNode, IdeaEdge, AIConfig, ChatMessage } from '../types';
+import { MAX_RADIUS, MIN_RADIUS, PALETTE, 兼容配色, 是完整色值 } from '../types';
+import { 读取本地画布, 写入本地画布 } from '../services/storage';
+
+/** 统一约束半径，避免新建/编辑绕过滑块上限 */
+function 规范半径(value: unknown, fallback = 44): number {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.min(MAX_RADIUS, Math.max(MIN_RADIUS, n)) : fallback;
+}
+
+/**
+ * 画布世界范围：始终保持铺满可见视口。
+ * 初始为视口大小（100% 缩放时正好铺满屏幕）；缩小时随视野一起向外扩展（缩小 = 画布变大，球的活动范围变大），
+ * 放大时画布不回缩；球只能活动在画布范围内。
+ */
+export const 画布世界 = { left: 0, top: 0, right: 900, bottom: 700 };
+/** 球体边缘与画布边界的最小间隙（世界像素） */
+export const 画布边距 = 12;
+
+/** 把一块可见世界区域并入画布（只会扩大，不会缩小） */
+export function 扩展画布世界(left: number, top: number, right: number, bottom: number): void {
+  画布世界.left = Math.min(画布世界.left, left);
+  画布世界.top = Math.min(画布世界.top, top);
+  画布世界.right = Math.max(画布世界.right, right);
+  画布世界.bottom = Math.max(画布世界.bottom, bottom);
+}
+
+/** 把球心坐标约束进画布范围内（考虑球半径，球比画布还大时居中） */
+export function 约束到画布(x: number, y: number, radius: number): { x: number; y: number } {
+  const 边 = radius + 画布边距;
+  const 宽 = 画布世界.right - 画布世界.left;
+  const 高 = 画布世界.bottom - 画布世界.top;
+  return {
+    x:
+      宽 <= 边 * 2
+        ? (画布世界.left + 画布世界.right) / 2
+        : Math.min(画布世界.right - 边, Math.max(画布世界.left + 边, x)),
+    y:
+      高 <= 边 * 2
+        ? (画布世界.top + 画布世界.bottom) / 2
+        : Math.min(画布世界.bottom - 边, Math.max(画布世界.top + 边, y)),
+  };
+}
+
+// 默认使用 OpenRouter 上的免费 DeepSeek 模型（OpenAI 兼容、支持浏览器直连、免费额度按限流计）
+// 如需换回 DeepSeek 官方或其他兼容服务，在 AI 助手的「设置」里修改 Base URL 与模型名即可
+const DEFAULT_CONFIG: AIConfig = {
+  baseUrl: 'https://openrouter.ai/api/v1',
+  apiKey: '',
+  model: 'deepseek/deepseek-v4.1-flash-1017:free',
+};
+
+function loadConfig(): AIConfig {
+  try {
+    const raw = localStorage.getItem('mindsphere:ai-config');
+    return raw ? { ...DEFAULT_CONFIG, ...JSON.parse(raw) } : DEFAULT_CONFIG;
+  } catch {
+    return DEFAULT_CONFIG;
+  }
+}
+
+interface MindState {
+  nodes: IdeaNode[];
+  edges: IdeaEdge[];
+  selectedId: string | null;
+  config: AIConfig;
+  chat: ChatMessage[];
+  aiThinking: boolean;
+
+  addNode: (partial?: Partial<IdeaNode>) => string;
+  updateNode: (id: string, patch: Partial<IdeaNode>) => void;
+  removeNode: (id: string) => void;
+  moveNode: (id: string, x: number, y: number) => void;
+  moveNodesBulk: (updates: Record<string, { x: number; y: number }>) => void;
+  importCanvas: (nodes: IdeaNode[], edges: IdeaEdge[]) => void;
+  clearCanvas: () => void;
+  selectNode: (id: string | null) => void;
+
+  addEdge: (from: string, to: string) => void;
+  removeEdge: (id: string) => void;
+
+  setConfig: (config: AIConfig) => void;
+  addChat: (message: ChatMessage) => void;
+  clearChat: () => void;
+  setAIThinking: (v: boolean) => void;
+}
+
+const START_NODES: IdeaNode[] = [
+  { id: nanoid(6), text: '我的核心想法', x: 620, y: 360, radius: 58, color: PALETTE[0], kind: 'idea', keywords: ['核心想法'], keywordsFor: '我的核心想法' },
+  { id: nanoid(6), text: '相关线索 A', x: 380, y: 220, radius: 40, color: PALETTE[1], kind: 'idea', keywords: ['线索 A'], keywordsFor: '相关线索 A' },
+  { id: nanoid(6), text: '相关线索 B', x: 880, y: 480, radius: 44, color: PALETTE[2], kind: 'idea', keywords: ['线索 B'], keywordsFor: '相关线索 B' },
+];
+
+const START_EDGES: IdeaEdge[] = [
+  { id: nanoid(6), from: START_NODES[0].id, to: START_NODES[1].id, label: '关联' },
+  { id: nanoid(6), from: START_NODES[0].id, to: START_NODES[2].id, label: '衍生' },
+];
+
+// 启动时优先恢复上次保存在本地的画布
+const 已存画布 = 读取本地画布();
+
+export const useMindStore = create<MindState>((set, get) => ({
+  nodes: 已存画布?.nodes ?? START_NODES,
+  edges: 已存画布?.edges ?? START_EDGES,
+  selectedId: null,
+  config: loadConfig(),
+  chat: [],
+  aiThinking: false,
+
+  addNode: (partial) => {
+    const id = nanoid(6);
+    const count = get().nodes.length;
+    const radius = 规范半径(partial?.radius);
+    const 位置 = 约束到画布(
+      partial?.x ?? 300 + Math.random() * 600,
+      partial?.y ?? 200 + Math.random() * 400,
+      radius
+    );
+    const node: IdeaNode = {
+      id,
+      text: partial?.text ?? '新想法',
+      x: 位置.x,
+      y: 位置.y,
+      radius,
+      color: 是完整色值(partial?.color)
+        ? 兼容配色(partial.color)
+        : PALETTE[count % PALETTE.length],
+      kind: partial?.kind ?? 'idea',
+    };
+    set((s) => ({ nodes: [...s.nodes, node], selectedId: id }));
+    return id;
+  },
+
+  updateNode: (id, patch) =>
+    set((s) => ({
+      nodes: s.nodes.map((n) =>
+        n.id === id
+          ? { ...n, ...patch, ...(patch.radius !== undefined ? { radius: 规范半径(patch.radius) } : {}) }
+          : n
+      ),
+    })),
+
+  removeNode: (id) =>
+    set((s) => ({
+      nodes: s.nodes.filter((n) => n.id !== id),
+      edges: s.edges.filter((e) => e.from !== id && e.to !== id),
+      selectedId: s.selectedId === id ? null : s.selectedId,
+    })),
+
+  moveNode: (id, x, y) =>
+    set((s) => ({ nodes: s.nodes.map((n) => (n.id === id ? { ...n, x, y } : n)) })),
+
+  moveNodesBulk: (updates) =>
+    set((s) => ({
+      nodes: s.nodes.map((n) => (updates[n.id] ? { ...n, ...updates[n.id] } : n)),
+    })),
+
+  importCanvas: (nodes, edges) =>
+    set({
+      // 导入/恢复的球一律收进当前画布纸面内，避免落在画布外看不见
+      nodes: nodes.map((n) => {
+        const p = 约束到画布(n.x, n.y, n.radius);
+        return p.x === n.x && p.y === n.y ? n : { ...n, x: p.x, y: p.y };
+      }),
+      edges,
+      selectedId: null,
+    }),
+
+  clearCanvas: () => set({ nodes: [], edges: [], selectedId: null }),
+
+  selectNode: (id) => set({ selectedId: id }),
+
+  addEdge: (from, to) => {
+    if (from === to) return;
+    const exists = get().edges.some(
+      (e) => (e.from === from && e.to === to) || (e.from === to && e.to === from)
+    );
+    if (exists) return;
+    set((s) => ({ edges: [...s.edges, { id: nanoid(6), from, to }] }));
+  },
+
+  removeEdge: (id) => set((s) => ({ edges: s.edges.filter((e) => e.id !== id) })),
+
+  setConfig: (config) => {
+    localStorage.setItem('mindsphere:ai-config', JSON.stringify(config));
+    set({ config });
+  },
+
+  addChat: (message) => set((s) => ({ chat: [...s.chat, message] })),
+  clearChat: () => set({ chat: [] }),
+  setAIThinking: (v) => set({ aiThinking: v }),
+}));
+
+/* ---------- 自动保存画布到 localStorage（节流，避免漂移时每帧写入） ---------- */
+
+let 保存定时器: number | null = null;
+
+function 调度保存() {
+  if (保存定时器 !== null) return;
+  保存定时器 = window.setTimeout(() => {
+    保存定时器 = null;
+    const s = useMindStore.getState();
+    写入本地画布(s.nodes, s.edges);
+  }, 1200);
+}
+
+useMindStore.subscribe((state, prev) => {
+  if (state.nodes !== prev.nodes || state.edges !== prev.edges) {
+    调度保存();
+  }
+});
+
+if (typeof window !== 'undefined') {
+  // 关闭/刷新页面前立刻落盘一次，保留最后的改动
+  window.addEventListener('pagehide', () => {
+    const s = useMindStore.getState();
+    写入本地画布(s.nodes, s.edges);
+  });
+}
