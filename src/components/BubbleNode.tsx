@@ -1,8 +1,9 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type Konva from 'konva';
-import { Group, Circle, Line, Text, Shape } from 'react-konva';
+import { Group, Circle, Ellipse, Text, Shape } from 'react-konva';
 import type { KonvaEventObject } from 'konva/lib/Node';
 import type { IdeaNode } from '../types';
+import { useMindStore } from '../store/useMindStore';
 import type { SquashInfo } from './IdeaCanvas';
 
 /** 供画布主循环命令式更新球体位置/挤压状态，并驱动球体自身的视觉弹簧与呼吸动画 */
@@ -56,7 +57,6 @@ interface MotionInfo {
 const PARTICLE_MAX = 32;
 const PARTICLE_INTERVAL = 0.018; // s，粒子生成间隔
 const RIPPLE_DURATION = 0.65; // s
-const WIND_COUNT = 6;
 const 轮廓采样数 = 32;
 
 /* ---------- 形变强度：与球体大小相关 ---------- */
@@ -70,6 +70,20 @@ function 形变系数(r: number): number {
   if (!Number.isFinite(r) || r <= 0) return 1;
   return Math.max(形变下限, Math.min(1, 形变基准半径 / r));
 }
+
+/** 绘制半径档位：精灵与文字缓存按档复用，实际尺寸由缩放弹簧精确跟随 */
+const 绘制档位 = 6;
+function 量化半径(r: number): number {
+  return Math.max(16, Math.min(500, Math.round(r / 绘制档位) * 绘制档位));
+}
+
+/* ---------- 星体环绕轨道 ---------- */
+/** 轨道倾角（度）：轻微倾斜让“从球后绕到球前”更有行星感 */
+const 星轨倾角度 = -12;
+const 星轨倾角 = (星轨倾角度 * Math.PI) / 180;
+/** 椭圆长/短轴相对球半径的比例：长轴在球外，短轴穿过球体形成遮挡 */
+const 星轨长轴比例 = 1.46;
+const 星轨短轴比例 = 0.62;
 
 /* ---------- 颜色工具 ---------- */
 
@@ -102,12 +116,14 @@ function 相对亮度(hex: string): number {
   return 0.2126 * 线性(r) + 0.7152 * 线性(g) + 0.0722 * 线性(b);
 }
 
-/** 球内文字配色：深色球用柔白字；浅色球用与球色同色系的深墨色，避免生硬纯黑 */
-function 球内文字色(hex: string): { fill: string; 浅色: boolean } {
-  if (相对亮度(hex) <= 0.17) {
+/** 球内文字配色：深色模式统一用白字；浅色模式按球体明度自动选深墨或柔白 */
+function 球内文字色(hex: string, 深色模式: boolean): { fill: string; 浅色: boolean } {
+  if (深色模式) return { fill: 'rgba(255,255,255,0.96)', 浅色: true };
+  const 基色 = 磨砂色(hex);
+  if (相对亮度(基色) <= 0.2) {
     return { fill: 'rgba(255,255,255,0.95)', 浅色: true };
   }
-  return { fill: mixRgba(hex, [24, 22, 20], 0.72, 0.92), 浅色: false };
+  return { fill: mixRgba(基色, [38, 42, 50], 0.68, 0.9), 浅色: false };
 }
 
 /** 粗略估算一段文字在球内的显示宽度（中文按字号、英文数字按窄一档） */
@@ -171,7 +187,7 @@ function 生成轮廓点(
     uy = squash.ny;
     px = -uy;
     py = ux;
-    depth = Math.max(-0.08 * r, Math.min(0.22 * r, squash.depth));
+    depth = Math.max(-0.1 * r, Math.min(0.3 * r, squash.depth));
     h = r - depth;
     压扁 = depth >= 0;
   }
@@ -189,7 +205,7 @@ function 生成轮廓点(
       let perp = r * sinT;
       if (压扁) {
         if (cosT > 0 && along > h) along = h;
-        perp *= 1 + 0.48 * (depth / r);
+        perp *= 1 + 0.58 * (depth / r);
       } else {
         along *= 1 - 0.5 * (depth / r);
         perp *= 1 + 0.25 * (depth / r);
@@ -212,6 +228,18 @@ function 生成轮廓点(
     }
 
     pts.push([x, y]);
+  }
+
+  // 角落双墙挤压时，回弹拉长会与运动拉伸叠加，使轮廓在极短瞬间超出原始半径，
+  // 视觉上像“突然变大一下”。统一限制最大半径，保留形变方向但不放大体积。
+  let 最大半径 = 0;
+  for (const [px, py] of pts) 最大半径 = Math.max(最大半径, Math.hypot(px, py));
+  const 半径上限 = r * 1.02;
+  if (最大半径 > 半径上限) {
+    const 比例 = 半径上限 / 最大半径;
+    for (let i = 0; i < pts.length; i++) {
+      pts[i] = [pts[i][0] * 比例, pts[i][1] * 比例];
+    }
   }
   return pts;
 }
@@ -253,7 +281,53 @@ function 创建离屏画布(逻辑边长: number, dpr: number) {
   return { canvas, c };
 }
 
+/** 磨砂基底：把调色板颜色向冷白混合，降低饱和度、提高明度 */
+function 磨砂色(hex: string): string {
+  const [r, g, b] = parseHex(hex);
+  const target = [247, 248, 250];
+  const t = 0.42;
+  const mix = (v: number, i: number) => Math.round(v + (target[i] - v) * t);
+  return `#${[mix(r, 0), mix(g, 1), mix(b, 2)]
+    .map((v) => v.toString(16).padStart(2, '0'))
+    .join('')}`;
+}
+
+/** 通用 hex 混色，用于深色模式下压低球体饱和度 */
+function 混色(hex: string, target: [number, number, number], t: number): string {
+  const [r, g, b] = parseHex(hex);
+  return `#${[r, g, b]
+    .map((v, i) => Math.round(v + (target[i] - v) * t).toString(16).padStart(2, '0'))
+    .join('')}`;
+}
+
+/** 深色背景下的球体色：向冷灰压暗并降饱和，但保留色相辨识度 */
+function 暗场球色(hex: string): string {
+  return 混色(hex, [42, 48, 60], 0.46);
+}
+
+let 噪点纹理: HTMLCanvasElement | null = null;
+/** 固定种子的细噪点：叠加在磨砂表面避免渐变色带，只生成一次 */
+function 取噪点纹理(): HTMLCanvasElement {
+  if (噪点纹理) return 噪点纹理;
+  const { canvas, c } = 创建离屏画布(64, 1);
+  const img = c.createImageData(64, 64);
+  let seed = 20261218;
+  for (let i = 0; i < img.data.length; i += 4) {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    const v = 118 + (seed & 31);
+    img.data[i] = v;
+    img.data[i + 1] = v;
+    img.data[i + 2] = v;
+    img.data[i + 3] = 255;
+  }
+  c.putImageData(img, 0, 0);
+  噪点纹理 = canvas;
+  return canvas;
+}
+
 function 生成球精灵(r: number, color: string, dpr: number): 球精灵 {
+  const 原色 = color;
+  color = 磨砂色(color);
   /* ---------- 本体：体积渐变 + 内阴影 + 底部透光焦散 + 弧形窗光 + 分段边缘光 ---------- */
   const body = 创建离屏画布(r * 2, dpr);
   const bc = body.c;
@@ -263,176 +337,36 @@ function 生成球精灵(r: number, color: string, dpr: number): 球精灵 {
   bc.arc(0, 0, r, 0, Math.PI * 2);
   bc.clip();
 
-  // 1) 实体凝胶基底：完全不透明，中间偏亮、边缘凝聚颜色与厚度
-  const g = bc.createRadialGradient(-r * 0.22, -r * 0.28, r * 0.05, 0, 0, r * 1.32);
-  g.addColorStop(0, mixRgba(color, [255, 255, 255], 0.3, 1));
-  g.addColorStop(0.38, mixRgba(color, [255, 255, 255], 0.09, 1));
-  g.addColorStop(0.7, rgba(color, 1));
-  g.addColorStop(0.9, mixRgba(color, [20, 28, 50], 0.2, 1));
-  g.addColorStop(1, mixRgba(color, [12, 18, 38], 0.4, 1));
+  // 1) 磨砂基底：近乎平涂，只用极弱明暗维持层次，不做任何高光或反射
+  const g = bc.createLinearGradient(-r * 0.7, -r * 0.7, r * 0.7, r * 0.7);
+  g.addColorStop(0, mixRgba(color, [255, 255, 255], 0.34, 1));
+  g.addColorStop(0.55, rgba(color, 1));
+  g.addColorStop(1, mixRgba(color, [104, 112, 126], 0.1, 1));
   bc.fillStyle = g;
   bc.fillRect(-r, -r, r * 2, r * 2);
 
-  // 2) 凝胶内部柔光：底部偏下的柔和色团，有果冻的通透与柔润
-  bc.save();
-  bc.translate(0, r * 0.45);
-  bc.scale(1, 0.46);
-  const gel = bc.createRadialGradient(0, 0, 0, 0, 0, r * 0.68);
-  gel.addColorStop(0, mixRgba(color, [255, 255, 255], 0.28, 0.3));
-  gel.addColorStop(0.55, mixRgba(color, [255, 255, 255], 0.16, 0.16));
-  gel.addColorStop(1, mixRgba(color, [255, 255, 255], 0.18, 0));
-  bc.fillStyle = gel;
-  bc.beginPath();
-  bc.arc(0, 0, r * 0.68, 0, Math.PI * 2);
-  bc.fill();
-  bc.restore();
-
-  // 3) 右下内缘厚度阴影
-  const inner = bc.createRadialGradient(-r * 0.3, -r * 0.34, r * 0.3, 0, 0, r * 1.08);
-  inner.addColorStop(0, 'rgba(12,18,36,0)');
-  inner.addColorStop(0.72, 'rgba(12,18,36,0)');
-  inner.addColorStop(0.92, mixRgba(color, [8, 12, 30], 0.6, 0.26));
-  inner.addColorStop(1, mixRgba(color, [8, 12, 30], 0.68, 0.46));
-  bc.fillStyle = inner;
-  bc.fillRect(-r, -r, r * 2, r * 2);
-
-  // 4) 左上柔光
-  const glow = bc.createRadialGradient(-r * 0.3, -r * 0.36, 0, -r * 0.3, -r * 0.36, r * 0.66);
-  glow.addColorStop(0, 'rgba(255,255,255,0.28)');
-  glow.addColorStop(0.55, 'rgba(255,255,255,0.07)');
-  glow.addColorStop(1, 'rgba(255,255,255,0)');
-  bc.fillStyle = glow;
-  bc.beginPath();
-  bc.arc(-r * 0.3, -r * 0.36, r * 0.66, 0, Math.PI * 2);
-  bc.fill();
-
-  // 5) 左上弧形窗光：多层叠加做出柔边，像光从曲面玻璃上滑过
-  bc.lineCap = 'round';
-  const 弧光渐变 = bc.createLinearGradient(-r * 0.95, -r * 0.95, -r * 0.02, -r * 0.05);
-  弧光渐变.addColorStop(0, 'rgba(255,255,255,0.78)');
-  弧光渐变.addColorStop(0.5, 'rgba(255,255,255,0.34)');
-  弧光渐变.addColorStop(1, 'rgba(255,255,255,0)');
-  const 画弧光 = (半径: number, 线宽: number, 起: number, 止: number, 透明度: number) => {
-    bc.save();
-    bc.globalAlpha = 透明度;
-    bc.strokeStyle = 弧光渐变;
-    bc.lineWidth = 线宽;
-    bc.beginPath();
-    bc.arc(0, 0, 半径, 起, 止);
-    bc.stroke();
-    bc.restore();
-  };
-  画弧光(r * 0.75, r * 0.14, -Math.PI * 0.98, -Math.PI * 0.5, 0.18);
-  画弧光(r * 0.76, r * 0.058, -Math.PI * 0.95, -Math.PI * 0.56, 0.62);
-  画弧光(r * 0.71, r * 0.02, -Math.PI * 0.9, -Math.PI * 0.62, 0.55);
-
-  // 6) 底部透光与折射亮弧：多层柔弧，像光穿过凝胶汇聚到底部
-  const 底弧渐变 = bc.createLinearGradient(-r * 0.7, r * 0.25, r * 0.7, r * 0.25);
-  底弧渐变.addColorStop(0, 'rgba(255,255,255,0)');
-  底弧渐变.addColorStop(0.5, mixRgba(color, [255, 255, 255], 0.72, 0.58));
-  底弧渐变.addColorStop(1, 'rgba(255,255,255,0)');
-  const 画底弧 = (半径: number, 线宽: number, 起: number, 止: number, 透明度: number) => {
-    bc.save();
-    bc.globalAlpha = 透明度;
-    bc.strokeStyle = 底弧渐变;
-    bc.lineWidth = 线宽;
-    bc.beginPath();
-    bc.arc(0, 0, 半径, 起, 止);
-    bc.stroke();
-    bc.restore();
-  };
-  画底弧(r * 0.8, r * 0.08, Math.PI * 0.24, Math.PI * 0.76, 0.28);
-  画底弧(r * 0.81, r * 0.026, Math.PI * 0.28, Math.PI * 0.72, 0.5);
-  画底弧(r * 0.93, r * 0.015, Math.PI * 0.36, Math.PI * 0.64, 0.26);
-
-  // 7) 右上锐点高光 + 左下淡淡的环境反光点
-  bc.save();
-  bc.translate(r * 0.3, -r * 0.45);
-  bc.rotate((24 * Math.PI) / 180);
-  bc.scale(r * 0.13, r * 0.095);
-  const glint = bc.createRadialGradient(0, 0, 0, 0, 0, 1);
-  glint.addColorStop(0, 'rgba(255,255,255,0.78)');
-  glint.addColorStop(0.5, 'rgba(255,255,255,0.28)');
-  glint.addColorStop(1, 'rgba(255,255,255,0)');
-  bc.fillStyle = glint;
-  bc.beginPath();
-  bc.arc(0, 0, 1, 0, Math.PI * 2);
-  bc.fill();
-  bc.restore();
-
-  const 反光 = bc.createRadialGradient(-r * 0.36, r * 0.42, 0, -r * 0.36, r * 0.42, r * 0.2);
-  反光.addColorStop(0, 'rgba(255,255,255,0.22)');
-  反光.addColorStop(1, 'rgba(255,255,255,0)');
-  bc.fillStyle = 反光;
-  bc.beginPath();
-  bc.arc(-r * 0.36, r * 0.42, r * 0.2, 0, Math.PI * 2);
-  bc.fill();
-
-  // 8) 分段边缘光：全周极细柔边 + 左上亮边 + 右下冷暗边
-  const 边宽 = Math.max(1.1, r * 0.028);
-  const 全周 = bc.createLinearGradient(-r, -r, r * 0.8, r * 0.8);
-  全周.addColorStop(0, 'rgba(255,255,255,0.58)');
-  全周.addColorStop(0.5, 'rgba(255,255,255,0.2)');
-  全周.addColorStop(1, 'rgba(255,255,255,0.07)');
-  bc.strokeStyle = 全周;
-  bc.lineWidth = Math.max(1, 边宽 * 0.85);
-  bc.beginPath();
-  bc.arc(0, 0, r - 边宽 * 0.4, 0, Math.PI * 2);
-  bc.stroke();
-
-  const 顶边 = bc.createLinearGradient(-r, -r, r * 0.4, r * 0.25);
-  顶边.addColorStop(0, 'rgba(255,255,255,0.95)');
-  顶边.addColorStop(0.45, 'rgba(255,255,255,0.34)');
-  顶边.addColorStop(1, 'rgba(255,255,255,0)');
-  bc.strokeStyle = 顶边;
+  // 2) 1px 半透明白边：极简磨砂的唯一轮廓光，不含任何反射高光
+  const 边宽 = Math.max(1, r * 0.012);
+  bc.strokeStyle = 'rgba(255,255,255,0.72)';
   bc.lineWidth = 边宽;
   bc.beginPath();
-  bc.arc(0, 0, r - 边宽 * 0.5, -Math.PI * 0.98, -Math.PI * 0.08);
+  bc.arc(0, 0, r - 边宽 / 2, 0, Math.PI * 2);
   bc.stroke();
 
-  const 底边 = bc.createLinearGradient(r * 0.6, 0, -r * 0.7, r * 0.7);
-  底边.addColorStop(0, mixRgba(color, [8, 12, 30], 0.62, 0.26));
-  底边.addColorStop(0.55, mixRgba(color, [10, 14, 34], 0.5, 0.1));
-  底边.addColorStop(1, 'rgba(255,255,255,0.12)');
-  bc.strokeStyle = 底边;
-  bc.lineWidth = 边宽;
-  bc.beginPath();
-  bc.arc(0, 0, r - 边宽 * 0.5, -Math.PI * 0.02, Math.PI * 0.98);
-  bc.stroke();
+  // 7) 细噪点：避免大面积渐变出现色带，让磨砂表面更真实
+  bc.save();
+  bc.globalAlpha = 0.05;
+  bc.globalCompositeOperation = 'soft-light';
+  const 纹理 = bc.createPattern(取噪点纹理(), 'repeat');
+  if (纹理) {
+    bc.fillStyle = 纹理;
+    bc.fillRect(-r, -r, r * 2, r * 2);
+  }
+  bc.restore();
   bc.restore();
 
-  /* ---------- 呼吸高光层：液态玻璃的流动亮边，透明度与微位移由动画驱动 ---------- */
+  /* ---------- 高光层留空：极简磨砂不要任何反光 ---------- */
   const sheen = 创建离屏画布(r * 2, dpr);
-  const sc = sheen.c;
-  sc.translate(r, r);
-  sc.save();
-  sc.beginPath();
-  sc.arc(0, 0, r * 0.97, 0, Math.PI * 2);
-  sc.clip();
-  const sg = sc.createLinearGradient(-r * 0.95, -r * 0.95, -r * 0.05, -r * 0.05);
-  sg.addColorStop(0, 'rgba(255,255,255,0.78)');
-  sg.addColorStop(0.5, 'rgba(255,255,255,0.28)');
-  sg.addColorStop(1, 'rgba(255,255,255,0)');
-  sc.strokeStyle = sg;
-  sc.lineCap = 'round';
-  sc.lineWidth = Math.max(1.5, r * 0.05);
-  sc.beginPath();
-  sc.arc(0, 0, r * 0.78, -Math.PI * 0.92, -Math.PI * 0.6);
-  sc.stroke();
-  sc.save();
-  sc.translate(r * 0.3, -r * 0.45);
-  sc.rotate((24 * Math.PI) / 180);
-  sc.scale(r * 0.115, r * 0.08);
-  const sgl = sc.createRadialGradient(0, 0, 0, 0, 0, 1);
-  sgl.addColorStop(0, 'rgba(255,255,255,0.8)');
-  sgl.addColorStop(0.6, 'rgba(255,255,255,0.24)');
-  sgl.addColorStop(1, 'rgba(255,255,255,0)');
-  sc.fillStyle = sgl;
-  sc.beginPath();
-  sc.arc(0, 0, 1, 0, Math.PI * 2);
-  sc.fill();
-  sc.restore();
-  sc.restore();
 
   /* ---------- 投影：玻璃更清透，影子更柔更淡，仍保留贴地感 ---------- */
   const shadowSize = r * 2.5;
@@ -440,9 +374,9 @@ function 生成球精灵(r: number, color: string, dpr: number): 球精灵 {
   const hc = shadow.c;
   hc.translate(shadowSize / 2, shadowSize / 2);
   const shFar = hc.createRadialGradient(0, r * 0.1, r * 0.2, 0, r * 0.1, r * 1.12);
-  shFar.addColorStop(0, 'rgba(44,58,90,0.16)');
-  shFar.addColorStop(0.55, 'rgba(44,58,90,0.07)');
-  shFar.addColorStop(1, 'rgba(44,58,90,0)');
+  shFar.addColorStop(0, 'rgba(56,62,74,0.1)');
+  shFar.addColorStop(0.55, 'rgba(56,62,74,0.04)');
+  shFar.addColorStop(1, 'rgba(56,62,74,0)');
   hc.fillStyle = shFar;
   hc.beginPath();
   hc.arc(0, r * 0.1, r * 1.12, 0, Math.PI * 2);
@@ -452,9 +386,9 @@ function 生成球精灵(r: number, color: string, dpr: number): 球精灵 {
   hc.translate(0, r * 0.22);
   hc.scale(1, 0.4);
   const shNear = hc.createRadialGradient(0, 0, r * 0.15, 0, 0, r * 0.95);
-  shNear.addColorStop(0, mixRgba(color, [20, 26, 48], 0.66, 0.25));
-  shNear.addColorStop(0.55, mixRgba(color, [20, 26, 48], 0.66, 0.11));
-  shNear.addColorStop(1, mixRgba(color, [20, 26, 48], 0.66, 0));
+  shNear.addColorStop(0, 'rgba(56,62,74,0.12)');
+  shNear.addColorStop(0.55, 'rgba(56,62,74,0.05)');
+  shNear.addColorStop(1, 'rgba(56,62,74,0)');
   hc.fillStyle = shNear;
   hc.beginPath();
   hc.arc(0, 0, r * 0.95, 0, Math.PI * 2);
@@ -463,7 +397,7 @@ function 生成球精灵(r: number, color: string, dpr: number): 球精灵 {
 
   return {
     r,
-    color,
+    color: 原色,
     dpr,
     body: body.canvas,
     sheen: sheen.canvas,
@@ -490,23 +424,17 @@ function BubbleNode({
 }: Props) {
   const groupRef = useRef<Konva.Group>(null);
   const labelRef = useRef<Konva.Text>(null);
+  const 深色模式 = useMindStore((s) => s.theme === 'dark');
+  const 深色模式Ref = useRef(深色模式);
+  深色模式Ref.current = 深色模式;
+  // 球体颜色随主题渐变，0 = 浅色配色，1 = 深色压暗配色
+  const 暗色混合Ref = useRef(深色模式 ? 1 : 0);
   const 初始位置Ref = useRef({ x: node.x, y: node.y });
   const particleRefs = useRef<(Konva.Circle | null)[]>([]);
   const rippleRef = useRef<Konva.Circle>(null);
   const particlesRef = useRef<Particle[]>([]);
   const spawnAccRef = useRef(0);
   const rippleStateRef = useRef<RippleState | null>(null);
-  const windRefs = useRef<(Konva.Line | null)[]>([]);
-  const windStrengthRef = useRef(0);
-  const windSeedsRef = useRef<{ side: number; lat: number; phase: number; len: number }[] | null>(null);
-  if (windSeedsRef.current === null) {
-    windSeedsRef.current = Array.from({ length: WIND_COUNT }, (_, i) => ({
-      side: i % 2 === 0 ? 1 : -1,
-      lat: 0.95 + Math.random() * 0.35,
-      phase: Math.random(),
-      len: 0.3 + Math.random() * 0.25,
-    }));
-  }
 
   // 每个球随机相位，避免所有球同步呼吸
   const phaseRef = useRef<number | null>(null);
@@ -519,22 +447,38 @@ function BubbleNode({
   const sourceRef = useRef(isSource);
   sourceRef.current = isSource;
   const radiusRef = useRef(node.radius);
-  radiusRef.current = node.radius;
+  // 绘制/排版半径按档位量化：滑块连续变化时复用同一张精灵和文字缓存，
+  // 实际视觉尺寸由弹簧比例精确跟随真实半径，不会先缩后跳。
+  const 绘制半径 = 量化半径(node.radius);
+  const 绘制半径Ref = useRef(绘制半径);
+  // scale = 当前视觉尺寸 / 绘制半径，目标 = 真实半径 / 绘制半径
+  const 缩放弹Ref = useRef({ scale: 1, vel: 0 });
+  if (radiusRef.current !== node.radius) {
+    if (绘制半径Ref.current !== 绘制半径) {
+      const 当前视觉 = 绘制半径Ref.current * 缩放弹Ref.current.scale;
+      绘制半径Ref.current = 绘制半径;
+      缩放弹Ref.current.scale = Math.max(0.3, Math.min(3, 当前视觉 / 绘制半径));
+    }
+    radiusRef.current = node.radius;
+  }
   const colorRef = useRef(node.color);
   colorRef.current = node.color;
   const 挤压Ref = useRef<SquashInfo | undefined>(undefined);
   const 精灵Ref = useRef<球精灵 | null>(null);
+  // 轨道星体：同一颗星分上下两层，上半圈藏在球后、下半圈绕到球前，形成行星掠过感
+  const 星体一后Ref = useRef<Konva.Circle>(null);
+  const 星体一前Ref = useRef<Konva.Circle>(null);
+  const 星体二后Ref = useRef<Konva.Circle>(null);
+  const 星体二前Ref = useRef<Konva.Circle>(null);
   const 拖拽中Ref = useRef(!!拖拽中);
   拖拽中Ref.current = !!拖拽中;
-  const sheenOpacityRef = useRef(0.4);
-  const sheenShiftRef = useRef({ x: 0, y: 0 });
   const 上次拖拽Ref = useRef(!!拖拽中);
   const 上次帧时Ref = useRef(performance.now());
   const 标签缓存键Ref = useRef<string | null>(null);
   const 特效可见Ref = useRef(false);
   const 出生时刻Ref = useRef<number | null>(null);
 
-  // 粒子 / 风线 / 波纹只在拖拽及松手后短暂挂载，平时不创建这 39 个 Konva 节点
+  // 粒子 / 波纹只在拖拽及松手后短暂挂载，平时不创建额外的 Konva 节点
   const [特效可见, set特效可见] = useState(false);
   useEffect(() => {
     if (拖拽中) {
@@ -567,7 +511,7 @@ function BubbleNode({
   /** 当前果冻形变（由弹簧状态决定，正值为压扁，负值为回弹拉长；极小形变直接走精灵贴图） */
   const 取当前形变 = (): SquashInfo | undefined => {
     const j = 果冻Ref.current;
-    if (Math.abs(j.amp) < Math.max(0.4, 0.012 * radiusRef.current)) return undefined;
+    if (Math.abs(j.amp) < Math.max(0.4, 0.012 * 绘制半径Ref.current)) return undefined;
     return { nx: j.nx, ny: j.ny, depth: j.amp };
   };
 
@@ -649,14 +593,17 @@ function BubbleNode({
   /** 自定义绘制：静止/漂移用离屏精灵贴图 + 仿射拉伸；接触压扁时走矢量轮廓，保持果冻形变 */
   const 绘制果冻球 = (ctx: any, _shape: Konva.Shape) => {
     const c = ctx._context as CanvasRenderingContext2D;
-    const r = radiusRef.current;
+    const r = 绘制半径Ref.current;
     const color = colorRef.current;
+    // 混合值量化到 0.05 一档，避免每帧重建离屏精灵
+    const 混合档 = Math.round(暗色混合Ref.current * 20) / 20;
+    const 球色 = 混合档 > 0.001 ? 混色(color, parseHex(暗场球色(color)), 混合档) : color;
     const 变形 = 取当前形变();
     const 运动 = 取运动状态();
     const active = selectedRef.current || sourceRef.current;
 
     if (!变形) {
-      const 精灵 = 取精灵(r, color);
+      const 精灵 = 取精灵(r, 球色);
       const a = Math.max(-0.16, Math.min(0.26, 运动.amp));
       const 有运动 = Math.abs(a) >= 0.0015;
 
@@ -682,21 +629,14 @@ function BubbleNode({
         );
       }
       c.drawImage(精灵.body, -r, -r, r * 2, r * 2);
-      const 光移 = sheenShiftRef.current;
-      c.save();
-      c.globalAlpha = sheenOpacityRef.current;
-      c.drawImage(精灵.sheen, -r + 光移.x * r, -r + 光移.y * r, r * 2, r * 2);
-      c.restore();
 
-      // 选中 / 连线起点：细环高亮
+      // 选中 / 连线起点：极细中性色环，不用发光
       if (active) {
         c.save();
         c.beginPath();
-        c.arc(0, 0, r + 7, 0, Math.PI * 2);
-        c.strokeStyle = sourceRef.current ? '#0a84ff' : 'rgba(10,132,255,0.9)';
-        c.lineWidth = 2;
-        c.shadowColor = 'rgba(10,132,255,0.45)';
-        c.shadowBlur = 12;
+        c.arc(0, 0, r + 6, 0, Math.PI * 2);
+        c.strokeStyle = sourceRef.current ? 'rgba(92,108,132,0.7)' : 'rgba(90,98,112,0.5)';
+        c.lineWidth = 1.25;
         c.stroke();
         c.restore();
       }
@@ -714,7 +654,7 @@ function BubbleNode({
       if (rad > 最大半径) 最大半径 = rad;
     }
     const 贴图边长 = 最大半径 * 2;
-    const 精灵 = 取精灵(r, color);
+    const 精灵 = 取精灵(r, 球色);
 
     c.save();
 
@@ -725,36 +665,23 @@ function BubbleNode({
     c.save();
     c.clip(轮廓路径);
     c.drawImage(精灵.body, -贴图边长 / 2, -贴图边长 / 2, 贴图边长, 贴图边长);
-    const 光移 = sheenShiftRef.current;
-    c.save();
-    c.globalAlpha = sheenOpacityRef.current;
-    c.drawImage(
-      精灵.sheen,
-      -贴图边长 / 2 + 光移.x * r,
-      -贴图边长 / 2 + 光移.y * r,
-      贴图边长,
-      贴图边长
-    );
-    c.restore();
     c.restore(); // 结束裁剪
 
     // 沿变形轮廓的分段边缘光（左上亮、右下压深），替代整圈均匀白描边
     const 轮廓边光 = c.createLinearGradient(-最大半径, -最大半径, 最大半径, 最大半径);
     轮廓边光.addColorStop(0, 'rgba(255,255,255,0.62)');
     轮廓边光.addColorStop(0.45, 'rgba(255,255,255,0.16)');
-    轮廓边光.addColorStop(1, mixRgba(color, [8, 12, 30], 0.58, 0.34));
+    轮廓边光.addColorStop(1, mixRgba(球色, [8, 12, 30], 0.58, 0.34));
     c.strokeStyle = 轮廓边光;
     c.lineWidth = Math.max(1.2, r * 0.03);
     c.stroke(轮廓路径);
 
-    // 选中 / 连线起点：沿变形轮廓的细环高亮
+    // 选中 / 连线起点：沿变形轮廓的极细中性色环
     if (active) {
       c.save();
-      const 高亮路径 = 构建轮廓路径(生成轮廓点(r + 7, 变形, 运动));
-      c.strokeStyle = sourceRef.current ? '#0a84ff' : 'rgba(10,132,255,0.9)';
-      c.lineWidth = 2;
-      c.shadowColor = 'rgba(10,132,255,0.45)';
-      c.shadowBlur = 12;
+      const 高亮路径 = 构建轮廓路径(生成轮廓点(r + 6, 变形, 运动));
+      c.strokeStyle = sourceRef.current ? 'rgba(92,108,132,0.7)' : 'rgba(90,98,112,0.5)';
+      c.lineWidth = 1.25;
       c.stroke(高亮路径);
       c.restore();
     }
@@ -765,7 +692,7 @@ function BubbleNode({
   /** 命中区域：随轮廓适当放宽一点，保证拖拽好抓 */
   const 命中区域 = (ctx: Konva.Context, shape: Konva.Shape) => {
     ctx.beginPath();
-    ctx.arc(0, 0, radiusRef.current + 3, 0, Math.PI * 2, false);
+    ctx.arc(0, 0, 绘制半径Ref.current + 3, 0, Math.PI * 2, false);
     ctx.closePath();
     ctx.fillStrokeShape(shape);
   };
@@ -776,9 +703,18 @@ function BubbleNode({
     if (!group) return;
     const dt = Math.min(0.05, Math.max(0.001, (now - 上次帧时Ref.current) / 1000));
     上次帧时Ref.current = now;
+
+    // 主题色渐变：避免切换瞬间球体颜色跳变
+    const 目标混合 = 深色模式Ref.current ? 1 : 0;
+    const 当前混合 = 暗色混合Ref.current;
+    if (当前混合 !== 目标混合) {
+      const 下一步 = 当前混合 + (目标混合 - 当前混合) * Math.min(1, dt * 7);
+      暗色混合Ref.current = Math.abs(目标混合 - 下一步) < 0.002 ? 目标混合 : 下一步;
+    }
+
     const t = now / 1000;
     const phase = phaseRef.current ?? 0;
-    const rNow = radiusRef.current;
+    const rNow = 绘制半径Ref.current;
     const 拖拽 = 拖拽中Ref.current;
     const m = 运动Ref.current;
       let instVx = (gx - m.lastX) / dt;
@@ -817,7 +753,7 @@ function BubbleNode({
       const 挤压 = 挤压Ref.current;
       const 果冻 = 果冻Ref.current;
       const drive = 挤压 && 挤压.depth > 0.2
-        ? Math.min(0.22 * rNow, 挤压.depth * 形变)
+        ? Math.min(0.28 * rNow, 挤压.depth * 形变)
         : 0;
       if (挤压 && drive > 0.2) {
         果冻.nx = 挤压.nx;
@@ -827,7 +763,7 @@ function BubbleNode({
       const 弹簧阻尼 = 12 + (1 - 形变) * 8;
       果冻.vel += ((drive - 果冻.amp) * 弹簧刚度 - 果冻.vel * 弹簧阻尼) * dt;
       果冻.amp += 果冻.vel * dt;
-      果冻.amp = Math.max(-0.08 * rNow, Math.min(0.22 * rNow, 果冻.amp));
+      果冻.amp = Math.max(-0.1 * rNow, Math.min(0.28 * rNow, 果冻.amp));
       if (drive === 0 && Math.abs(果冻.amp) < 0.03 && Math.abs(果冻.vel) < 0.2) {
         果冻.amp = 0;
         果冻.vel = 0;
@@ -839,16 +775,48 @@ function BubbleNode({
       const idleY = -0.02 * Math.sin(t * 1.1 + phase + 0.55) * idleFactor;
       const rot = 1.4 * Math.sin(t * 0.8 + phase) * idleFactor;
       const 出生 = 取出生成缩放(now);
-      group.scaleX((1 + idleX) * 出生.x);
-      group.scaleY((1 + idleY) * 出生.y);
+
+      // 半径变化：弹簧精确跟随真实半径与绘制档位的比例，保留速度，连续拖动滑杆也不会重启
+      const 缩放弹 = 缩放弹Ref.current;
+      const 目标比例 = radiusRef.current / 绘制半径Ref.current;
+      缩放弹.vel += ((目标比例 - 缩放弹.scale) * 150 - 缩放弹.vel * 9) * dt;
+      缩放弹.scale += 缩放弹.vel * dt;
+      缩放弹.scale = Math.max(0.3, Math.min(3, 缩放弹.scale));
+      if (Math.abs(缩放弹.scale - 目标比例) < 0.001 && Math.abs(缩放弹.vel) < 0.01) {
+        缩放弹.scale = 目标比例;
+        缩放弹.vel = 0;
+      }
+      // 与出生动画一样的交替挤压：弹大时横向略鼓，回弹时纵向略鼓
+      const 缩放晃动 = Math.max(-0.075, Math.min(0.075, 缩放弹.vel * 0.03));
+      group.scaleX((1 + idleX) * 出生.x * 缩放弹.scale * (1 + 缩放晃动));
+      group.scaleY((1 + idleY) * 出生.y * 缩放弹.scale * (1 - 缩放晃动 * 0.72));
       group.rotation(rot);
 
-      // 高光呼吸：透明度与位置都轻微浮动，避免高光像固定贴图
-      const breath = 0.5 + 0.5 * Math.sin(t * 1.1 + phase);
-      sheenOpacityRef.current = 0.3 + 0.16 * breath;
-      const 光移 = sheenShiftRef.current;
-      光移.x = -0.022 * Math.sin(t * 1.1 + phase + 0.5) * idleFactor;
-      光移.y = -0.016 * Math.cos(t * 1.1 + phase) * idleFactor;
+      // 星体：沿微倾椭圆绕球公转，上半圈被球挡住、下半圈绕到球前
+      const 长轴 = 绘制半径Ref.current * 星轨长轴比例;
+      const 短轴 = 绘制半径Ref.current * 星轨短轴比例;
+      const cosTilt = Math.cos(星轨倾角);
+      const sinTilt = Math.sin(星轨倾角);
+      const 更新星体 = (
+        后层: Konva.Circle | null,
+        前层: Konva.Circle | null,
+        进度: number
+      ) => {
+        if (!后层 && !前层) return;
+        const θ = ((((进度 % 1) + 1) % 1) * Math.PI * 2);
+        const ox = Math.cos(θ) * 长轴;
+        const oy = Math.sin(θ) * 短轴;
+        const x = ox * cosTilt - oy * sinTilt;
+        const y = ox * sinTilt + oy * cosTilt;
+        后层?.position({ x, y });
+        前层?.position({ x, y });
+        // 在轨道最左/右两端切换前后层，此时星体远离球体，不会看到遮挡关系突变
+        const 在前方 = Math.sin(θ) > 0;
+        后层?.opacity(在前方 ? 0 : 1);
+        前层?.opacity(在前方 ? 1 : 0);
+      };
+      更新星体(星体一后Ref.current, 星体一前Ref.current, t * 0.16 + phase / (Math.PI * 2));
+      更新星体(星体二后Ref.current, 星体二前Ref.current, t * 0.11 + (phase * 1.7) / (Math.PI * 2));
 
       // ===== 拖拽粒子尾迹：拖动时从球体后缘洒出细小光点 =====
       const particles = particlesRef.current;
@@ -902,29 +870,6 @@ function BubbleNode({
         dot.opacity(0.55 * p.a * Math.pow(1 - age, 1.7));
       }
 
-      // ===== 运动方向前方的“风”：几缕很淡的短气流线 =====
-      const windTarget = 拖拽 ? Math.min(1, Math.max(0, (speed - 120) / 600)) : 0;
-      windStrengthRef.current += (windTarget - windStrengthRef.current) * (1 - Math.exp(-dt * 9));
-      const wind = windStrengthRef.current;
-      const windSeeds = windSeedsRef.current!;
-      for (let i = 0; i < WIND_COUNT; i++) {
-        const line = windRefs.current[i];
-        if (!line) continue;
-        if (wind < 0.02) {
-          line.opacity(0);
-          continue;
-        }
-        const seed = windSeeds[i];
-        const flow = (t * 1.7 + seed.phase) % 1;
-        const dist = rNow * (0.85 - 1.7 * flow);
-        const latPx = seed.side * seed.lat * rNow;
-        const px = gx + m.nx * dist - m.ny * latPx;
-        const py = gy + m.ny * dist + m.nx * latPx;
-        const len = rNow * seed.len * (0.6 + 0.6 * flow);
-        line.points([px, py, px + m.nx * len, py + m.ny * len]);
-        line.opacity(wind * 0.42 * Math.sin(Math.PI * flow));
-      }
-
       // ===== 松开时的一圈扩散波纹 =====
       if (上次拖拽Ref.current && !拖拽) {
         rippleStateRef.current = {
@@ -962,7 +907,6 @@ function BubbleNode({
     if (connectMode || editing) return;
     e.cancelBubble = true;
     groupRef.current?.moveToTop();
-    onSelect(node.id);
     onPointerDown(node.id);
   };
 
@@ -970,11 +914,10 @@ function BubbleNode({
     if (connectMode || editing) return;
     e.cancelBubble = true;
     groupRef.current?.moveToTop();
-    onSelect(node.id);
     onPointerDown(node.id);
   };
 
-  const r = node.radius;
+  const r = 绘制半径;
 
   // —— 球内文字：优先显示 AI 提取的关键词，未提取或原文已变时降级显示原文；关键词按整词折行 ——
   // 字号、行高、字距、换行宽度全部按球体半径等比缩放：小球字小、大球字大，排版比例保持一致
@@ -990,7 +933,7 @@ function BubbleNode({
     ? Math.min(3, Math.max(1, 标签文案.split('\n').length))
     : 2;
   const 标签高 = 标签行高 * 标签行数;
-  const { fill: 标签色, 浅色: 浅色字 } = 球内文字色(node.color);
+  const { fill: 标签色, 浅色: 浅色字 } = 球内文字色(node.color, 深色模式);
 
   // 文案 / 尺寸 / 颜色变化时重建缓存位图；位置由 Group 跟随主循环移动，无需每帧校正
   useLayoutEffect(() => {
@@ -1009,22 +952,6 @@ function BubbleNode({
     <>
       {特效可见 && (
         <>
-          {/* 移动方向前方的风（很淡的短气流线） */}
-          {Array.from({ length: WIND_COUNT }).map((_, i) => (
-            <Line
-              key={`wind-${i}`}
-              ref={(el) => {
-                windRefs.current[i] = el;
-              }}
-              points={[0, 0, 0, 0]}
-              stroke={mixRgba(node.color, [255, 255, 255], 0.55, 1)}
-              strokeWidth={1.4}
-              lineCap="round"
-              opacity={0}
-              listening={false}
-            />
-          ))}
-
           {/* 拖拽粒子尾迹（位于球体下层） */}
           {Array.from({ length: PARTICLE_MAX }).map((_, i) => (
             <Circle
@@ -1059,25 +986,69 @@ function BubbleNode({
         onTouchStart={handleTouchStart}
         onClick={(e) => {
           e.cancelBubble = true;
-          if (connectMode) onSelect(node.id);
+          onSelect(node.id);
         }}
         onTap={(e) => {
           e.cancelBubble = true;
-          if (connectMode) onSelect(node.id);
+          onSelect(node.id);
         }}
         onDblClick={(e) => {
           e.cancelBubble = true;
           if (!connectMode) onStartEdit(node.id);
         }}
       >
+        {/* 极淡椭圆轨道：星体绕球公转，上半圈在球后、下半圈在球前 */}
+        <Ellipse
+          x={0}
+          y={0}
+          radiusX={绘制半径 * 星轨长轴比例}
+          radiusY={绘制半径 * 星轨短轴比例}
+          rotation={星轨倾角度}
+          stroke="rgba(96,104,118,0.09)"
+          strokeWidth={1}
+          dash={[1.5, 8]}
+          listening={false}
+        />
+        {/* 球体后层：上半圈可见，进入球体轮廓时被遮住 */}
+        <Circle
+          ref={星体一后Ref}
+          radius={Math.max(2.4, 绘制半径 * 0.032)}
+          fill={mixRgba(node.color, [104, 114, 128], 0.42, 0.58)}
+          opacity={0}
+          listening={false}
+        />
+        <Circle
+          ref={星体二后Ref}
+          radius={Math.max(2, 绘制半径 * 0.026)}
+          fill="rgba(110,120,134,0.5)"
+          opacity={0}
+          listening={false}
+        />
+
         {/* 可形变的果冻球体 */}
         <Shape sceneFunc={绘制果冻球} hitFunc={命中区域} />
+
+        {/* 球体前层：下半圈绕到球前，掠过球面 */}
+        <Circle
+          ref={星体一前Ref}
+          radius={Math.max(2.4, 绘制半径 * 0.032)}
+          fill={mixRgba(node.color, [104, 114, 128], 0.42, 0.58)}
+          opacity={0}
+          listening={false}
+        />
+        <Circle
+          ref={星体二前Ref}
+          radius={Math.max(2, 绘制半径 * 0.026)}
+          fill="rgba(110,120,134,0.5)"
+          opacity={0}
+          listening={false}
+        />
 
         {/* 球内文字：AI 关键词（未提取时降级为原文），居中最多两行 */}
         <Text
           ref={labelRef}
           x={-标签宽 / 2}
-          y={-标签高 / 2}
+          y={-标签高 / 2 - 标签字号 * 0.07}
           width={标签宽}
           height={标签高}
           text={标签文案}
@@ -1091,7 +1062,7 @@ function BubbleNode({
           fill={标签色}
           shadowColor={浅色字 ? 'rgba(0,0,0,0.24)' : 'transparent'}
           shadowBlur={浅色字 ? Math.max(1, 标签字号 * 0.13) : 0}
-          shadowOffsetY={浅色字 ? Math.max(0.6, 标签字号 * 0.07) : 0}
+          shadowOffsetY={浅色字 ? Math.max(0.5, 标签字号 * 0.04) : 0}
           opacity={editing ? 0 : 1}
           listening={false}
           wrap="word"

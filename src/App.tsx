@@ -10,6 +10,8 @@ import { 初始化关键词提取 } from './services/keywords';
 export default function App() {
   const 想法数量 = useMindStore((s) => s.nodes.length);
   const 连线数量 = useMindStore((s) => s.edges.length);
+  const theme = useMindStore((s) => s.theme);
+  const toggleTheme = useMindStore((s) => s.toggleTheme);
   const addNode = useMindStore((s) => s.addNode);
   const importCanvas = useMindStore((s) => s.importCanvas);
   const clearCanvas = useMindStore((s) => s.clearCanvas);
@@ -74,6 +76,10 @@ export default function App() {
   useEffect(() => 初始化关键词提取(), []);
 
   useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  useEffect(() => {
     const el = canvasHostRef.current;
     if (!el) return;
     const update = () => set尺寸({ width: el.clientWidth, height: el.clientHeight });
@@ -84,7 +90,9 @@ export default function App() {
   }, []);
 
   return (
-    <div className="app-shell">
+    <>
+      <div className="theme-backdrop" aria-hidden="true" />
+      <div className="app-shell">
       <header className="topbar">
         <div className="brand">
           <span className="brand-mark" />
@@ -97,6 +105,14 @@ export default function App() {
           <span>{连线数量} 条连线</span>
         </div>
         <div className="toolbar">
+          <button
+            className="btn btn-ghost"
+            onClick={toggleTheme}
+            title={theme === 'dark' ? '切换到浅色模式' : '切换到深色模式'}
+            aria-label={theme === 'dark' ? '切换到浅色模式' : '切换到深色模式'}
+          >
+            {theme === 'dark' ? '浅色' : '深色'}
+          </button>
           <button className="btn btn-primary" onClick={居中新建想法}>新想法</button>
           <button
             className={`btn ${连线模式 ? 'btn-active' : 'btn-ghost'}`}
@@ -136,6 +152,7 @@ export default function App() {
           <AIPanel />
         </aside>
       </div>
-    </div>
+      </div>
+    </>
   );
 }

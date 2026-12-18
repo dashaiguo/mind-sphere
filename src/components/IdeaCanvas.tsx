@@ -109,6 +109,7 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
   const nodes = useMindStore((s) => s.nodes);
   const edges = useMindStore((s) => s.edges);
   const selectedId = useMindStore((s) => s.selectedId);
+  const 深色模式 = useMindStore((s) => s.theme === 'dark');
   const addNode = useMindStore((s) => s.addNode);
   const selectNode = useMindStore((s) => s.selectNode);
   const addEdge = useMindStore((s) => s.addEdge);
@@ -137,7 +138,12 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
     pointerY: number;
     vx: number;
     vy: number;
+    起始X: number;
+    起始Y: number;
+    移动过: boolean;
   } | null>(null);
+  // 本次按下是否已经变成拖动：用于阻止拖动结束时的 click 选中并弹出卡片
+  const 刚拖拽过Ref = useRef(false);
   const 编辑中Ref = useRef<string | null>(null);
   const 悬停中Ref = useRef<string | null>(null);
   // 指针当前停在哪个球的悬停卡片上（含透明悬停桥）；离开计时到点时若仍停在卡片上则不清除悬停
@@ -228,6 +234,7 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
 
   // 连线批量绘制所需的实时数据
   const 节点映射Ref = useRef<Record<string, IdeaNode>>({});
+  const 深色模式Ref = useRef(深色模式);
   const 连线列表Ref = useRef(edges);
   const 高亮Ref = useRef<{ selectedId: string | null; 连线起点: string | null }>({
     selectedId: null,
@@ -236,6 +243,7 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
   const 节点映射: Record<string, IdeaNode> = {};
   for (const n of nodes) 节点映射[n.id] = n;
   节点映射Ref.current = 节点映射;
+  深色模式Ref.current = 深色模式;
   连线列表Ref.current = edges;
   高亮Ref.current = { selectedId, 连线起点 };
 
@@ -294,18 +302,20 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
         起点 === from.id ||
         起点 === to.id;
 
-      // 白色玻璃描边垫底，让线在彩色背景上也清晰
+      // 浅色底用白色描边垫底；深色底改为冷灰描边，让线仍然清晰但不刺眼
+      const 暗色 = 深色模式Ref.current;
       c.beginPath();
       c.moveTo(geo.ax, geo.ay);
       c.quadraticCurveTo(geo.mx, geo.my, geo.bx, geo.by);
-      c.strokeStyle = 'rgba(255,255,255,0.55)';
+      c.strokeStyle = 暗色 ? 'rgba(156,174,204,0.28)' : 'rgba(255,255,255,0.55)';
       c.lineWidth = active ? 4.2 : 3.2;
       c.stroke();
 
       // 两端颜色渐变的细曲线
+      const 线透明度 = 暗色 ? (active ? 1 : 0.82) : active ? 0.95 : 0.62;
       const grad = c.createLinearGradient(geo.ax, geo.ay, geo.bx, geo.by);
-      grad.addColorStop(0, 颜色透明(from.color, active ? 0.95 : 0.62));
-      grad.addColorStop(1, 颜色透明(to.color, active ? 0.95 : 0.62));
+      grad.addColorStop(0, 颜色透明(from.color, 线透明度));
+      grad.addColorStop(1, 颜色透明(to.color, 线透明度));
       c.beginPath();
       c.moveTo(geo.ax, geo.ay);
       c.quadraticCurveTo(geo.mx, geo.my, geo.bx, geo.by);
@@ -350,6 +360,11 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
       const v = 视图Ref.current;
       d.pointerX = (ev.clientX - rect.left - v.x) / v.scale;
       d.pointerY = (ev.clientY - rect.top - v.y) / v.scale;
+      if (!d.移动过 && Math.hypot(d.pointerX - d.起始X, d.pointerY - d.起始Y) > 3) {
+        d.移动过 = true;
+        // Konva 在 pointerup 目标阶段就触发 click，早于 window 的 pointerup，因此这里立即标记
+        刚拖拽过Ref.current = true;
+      }
     };
     const 松开 = () => {
       const 平移 = 平移Ref.current;
@@ -366,6 +381,8 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
       }
       const d = 拖拽Ref.current;
       if (!d) return;
+      刚拖拽过Ref.current = d.移动过;
+      if (d.移动过) window.setTimeout(() => { 刚拖拽过Ref.current = false; }, 0);
       拖拽Ref.current = null;
       卡片悬停Ref.current = null;
       set拖拽中(null);
@@ -374,20 +391,7 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
         const 系数 = Math.min(1, 520 / 速率) * 0.8;
         惯性Ref.current = { id: d.id, vx: d.vx * 系数, vy: d.vy * 系数 };
       }
-      // 松手时指针仍停在被松开的球上：恢复悬停（否则 Konva 不会重复触发 mouseenter，球像被点了以后不再悬停）
-      const 实时位置 = 位置Ref.current[d.id];
-      const 松开节点 = useMindStore.getState().nodes.find((n) => n.id === d.id);
-      if (实时位置 && 松开节点) {
-        const dx = d.pointerX - 实时位置.x;
-        const dy = d.pointerY - 实时位置.y;
-        if (dx * dx + dy * dy <= 松开节点.radius * 松开节点.radius) {
-          if (悬停离开计时Ref.current !== null) {
-            window.clearTimeout(悬停离开计时Ref.current);
-            悬停离开计时Ref.current = null;
-          }
-          set悬停中(d.id);
-        }
-      }
+      // 是否打开卡片交给 click 处理：拖动过的按下不会产生 click，单击则由 处理球点击 打开
     };
     window.addEventListener('pointermove', 移动);
     window.addEventListener('pointerup', 松开);
@@ -682,9 +686,9 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
           const 几何压扁A = Math.max(0, ra - hA);
           const 几何压扁B = Math.max(0, rb - hB);
           // 基础接触形变 + 冲击速度带来的额外压扁；轻微碰撞有柔和挤压，用力拖过去也不过火
-          const 冲击压扁 = Math.min(0.08 * 最小半径, 冲击速度 * 0.03);
-          const targetA = Math.min(0.18 * ra, Math.max(几何压扁A, 0.05 * ra + 冲击压扁));
-          const targetB = Math.min(0.18 * rb, Math.max(几何压扁B, 0.05 * rb + 冲击压扁));
+          const 冲击压扁 = Math.min(0.11 * 最小半径, 冲击速度 * 0.04);
+          const targetA = Math.min(0.24 * ra, Math.max(几何压扁A, 0.06 * ra + 冲击压扁));
+          const targetB = Math.min(0.24 * rb, Math.max(几何压扁B, 0.06 * rb + 冲击压扁));
           if (targetA > 0.2) {
             挤压映射[a.n.id] = { nx: nx2, ny: ny2, depth: targetA };
           }
@@ -703,12 +707,13 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
         }
       }
 
-      // 画布边界：被拖拽、碰撞推开、窗口缩小或半径变大等情况一律把球收进画布范围内；
-      // 贴边时把仍朝外运动的速度折回（轻柔反弹），避免球卡在边界外或黏在墙上
-      const 画布左 = 画布世界.left;
-      const 画布右 = 画布世界.right;
-      const 画布上 = 画布世界.top;
-      const 画布下 = 画布世界.bottom;
+      // 有效边界 = 当前视野对应的世界范围：缩放/窗口变化时，视野外的球会被边缘夹回并轻弹；
+      // 这样球始终留在可见画布内，而不会跑到用户看不见的世界角落
+      const 当前视图 = 视图Ref.current;
+      const 画布左 = -当前视图.x / 当前视图.scale;
+      const 画布上 = -当前视图.y / 当前视图.scale;
+      const 画布右 = 画布左 + 尺寸Ref.current.width / 当前视图.scale;
+      const 画布下 = 画布上 + 尺寸Ref.current.height / 当前视图.scale;
       const 画布宽 = 画布右 - 画布左;
       const 画布高 = 画布下 - 画布上;
       const 拖拽球id = 当前拖拽?.id ?? null;
@@ -716,6 +721,8 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
         const p = 位置[n.id];
         if (!p) continue;
         const 边 = n.radius + 画布边距;
+        const 原x = p.x;
+        const 原y = p.y;
         let 贴左 = false;
         let 贴右 = false;
         let 贴上 = false;
@@ -727,6 +734,36 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
         else if (p.y < 画布上 + 边) { p.y = 画布上 + 边; 贴上 = true; }
         else if (p.y > 画布下 - 边) { p.y = 画布下 - 边; 贴下 = true; }
         const sp = 速度[n.id];
+
+        // 撞墙也像撞球一样压扁：法线指向墙外，深度由穿入量和撞击速度共同决定
+        const 穿入 = Math.max(
+          贴左 ? 画布左 + 边 - 原x : 0,
+          贴右 ? 原x - (画布右 - 边) : 0,
+          贴上 ? 画布上 + 边 - 原y : 0,
+          贴下 ? 原y - (画布下 - 边) : 0
+        );
+        const 撞速 = Math.max(
+          贴左 ? -(sp?.vx ?? 0) : 0,
+          贴右 ? (sp?.vx ?? 0) : 0,
+          贴上 ? -(sp?.vy ?? 0) : 0,
+          贴下 ? (sp?.vy ?? 0) : 0
+        );
+        if (贴左 || 贴右 || 贴上 || 贴下) {
+          const 深度 = Math.min(
+            0.26 * n.radius,
+            Math.min(0.18 * n.radius, 穿入 * 0.6) + Math.min(0.1 * n.radius, 撞速 * 0.03)
+          );
+          if (深度 > 0.2) {
+            const 已有 = 挤压映射[n.id];
+            // 角落里两面墙同时接触时合成对角法线，避免法线在 x/y 之间来回跳导致形变方向突变
+            const 墙法线x = (贴右 ? 1 : 0) - (贴左 ? 1 : 0);
+            const 墙法线y = (贴下 ? 1 : 0) - (贴上 ? 1 : 0);
+            const 法线长度 = Math.hypot(墙法线x, 墙法线y) || 1;
+            const 边界法线 = { nx: 墙法线x / 法线长度, ny: 墙法线y / 法线长度 };
+            if (!已有 || 已有.depth < 深度) 挤压映射[n.id] = { ...边界法线, depth: 深度 };
+          }
+        }
+
         if (sp && n.id !== 拖拽球id) {
           if (贴左 && sp.vx < 0) sp.vx = -sp.vx * 0.5;
           if (贴右 && sp.vx > 0) sp.vx = -sp.vx * 0.5;
@@ -817,6 +854,11 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
   }, [selectedId, removeNode]);
 
   const 处理球点击 = useCallback((id: string) => {
+    // 刚拖动过：这次 pointerup 触发的 click 只算拖动尾巴，不选中也不弹卡片
+    if (刚拖拽过Ref.current) {
+      刚拖拽过Ref.current = false;
+      return;
+    }
     if (连线模式) {
       if (!连线起点) {
         set连线起点(id);
@@ -828,6 +870,12 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
       }
     } else {
       selectNode(id);
+      if (悬停离开计时Ref.current !== null) {
+        window.clearTimeout(悬停离开计时Ref.current);
+        悬停离开计时Ref.current = null;
+      }
+      卡片悬停Ref.current = null;
+      set悬停中(id);
     }
   }, [连线模式, 连线起点, addEdge, selectNode]);
 
@@ -915,6 +963,8 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
     }
     set悬停中(null);
     卡片悬停Ref.current = null;
+    // 按下即视为可能的拖动：不选中、不弹卡片；单击时由 click 再打开
+    刚拖拽过Ref.current = false;
     拖拽Ref.current = {
       id,
       offsetX: 实时.x - 指针.x,
@@ -923,6 +973,9 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
       pointerY: 指针.y,
       vx: 0,
       vy: 0,
+      起始X: 指针.x,
+      起始Y: 指针.y,
+      移动过: false,
     };
     set拖拽中(id);
   }, [连线模式, 编辑中, 转世界坐标]);
@@ -955,17 +1008,9 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
     [取消悬停离开]
   );
 
-  const 处理悬停进入 = useCallback(
-    (id: string) => {
-      取消悬停离开();
-      // 拖拽中指针可能滑过其他球，忽略这些悬停进入，拖松手后再恢复正常悬停
-      if (拖拽Ref.current) return;
-      卡片悬停Ref.current = null;
-      set悬停中(id);
-    },
-    [取消悬停离开]
-  );
-  const 处理悬停离开 = useCallback((id: string) => 安排悬停离开(id), [安排悬停离开]);
+  // 悬停只用于准备拖动：不弹卡片、不选中。卡片由单击打开，由右上角叉号或拖动物球关闭
+  const 处理悬停进入 = useCallback(() => {}, []);
+  const 处理悬停离开 = useCallback(() => {}, []);
 
   useEffect(
     () => () => {
@@ -1106,9 +1151,22 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
           }}
           onMouseLeave={() => {
             if (卡片悬停Ref.current === 悬停节点.id) 卡片悬停Ref.current = null;
-            安排悬停离开(悬停节点.id);
           }}
         >
+          <button
+            type="button"
+            className="bubble-card-close"
+            title="关闭信息框"
+            aria-label="关闭信息框"
+            onClick={(e) => {
+              e.stopPropagation();
+              取消悬停离开();
+              卡片悬停Ref.current = null;
+              set悬停中(null);
+            }}
+          >
+            ×
+          </button>
           <div className="bubble-card-body">
             <div className="bubble-card-head">
               <span

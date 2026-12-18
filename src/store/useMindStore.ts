@@ -4,6 +4,21 @@ import type { IdeaNode, IdeaEdge, AIConfig, ChatMessage } from '../types';
 import { MAX_RADIUS, MIN_RADIUS, PALETTE, 兼容配色, 是完整色值 } from '../types';
 import { 读取本地画布, 写入本地画布 } from '../services/storage';
 
+/** 明暗主题：只影响界面与球内文字，不影响球体本身 */
+export type Theme = 'light' | 'dark';
+const 主题存储键 = 'mindsphere:theme';
+
+function 读取主题(): Theme {
+  try {
+    return localStorage.getItem(主题存储键) === 'dark' ? 'dark' : 'light';
+  } catch {
+    return 'light';
+  }
+}
+
+const 初始主题 = 读取主题();
+if (typeof document !== 'undefined') document.documentElement.dataset.theme = 初始主题;
+
 /** 统一约束半径，避免新建/编辑绕过滑块上限 */
 function 规范半径(value: unknown, fallback = 44): number {
   const n = Number(value);
@@ -68,7 +83,9 @@ interface MindState {
   config: AIConfig;
   chat: ChatMessage[];
   aiThinking: boolean;
+  theme: Theme;
 
+  toggleTheme: () => void;
   addNode: (partial?: Partial<IdeaNode>) => string;
   updateNode: (id: string, patch: Partial<IdeaNode>) => void;
   removeNode: (id: string) => void;
@@ -108,6 +125,17 @@ export const useMindStore = create<MindState>((set, get) => ({
   config: loadConfig(),
   chat: [],
   aiThinking: false,
+  theme: 初始主题,
+
+  toggleTheme: () => {
+    const 下一个 = useMindStore.getState().theme === 'dark' ? 'light' : 'dark';
+    try {
+      localStorage.setItem(主题存储键, 下一个);
+    } catch {
+      // 隐私模式下无法持久化时仍允许当次切换
+    }
+    set({ theme: 下一个 });
+  },
 
   addNode: (partial) => {
     const id = nanoid(6);
