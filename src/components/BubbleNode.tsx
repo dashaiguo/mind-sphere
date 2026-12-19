@@ -604,6 +604,8 @@ function BubbleNode({
 
   /** 当前果冻形变（由弹簧状态决定，正值为压扁，负值为回弹拉长；极小形变直接走精灵贴图） */
   const 取当前形变 = (): SquashInfo | undefined => {
+    // 核心思想球保持固定陨石轮廓，不参与任何碰撞/运动形变
+    if (node.kind === 'core') return undefined;
     const j = 果冻Ref.current;
     if (Math.abs(j.amp) < Math.max(0.4, 0.012 * 绘制半径Ref.current)) return undefined;
     return { nx: j.nx, ny: j.ny, depth: j.amp };
@@ -719,10 +721,9 @@ function BubbleNode({
     const 是核心 = node.kind === 'core';
 
     if (是核心) {
-      // 核心球始终用同一套矢量轮廓绘制：接触与否只是同一路径上的平滑凹陷，
-      // 不会出现两套渲染路径来回切换导致的轮廓突变（冒角 / 削角）
+      // 核心思想球固定陨石轮廓：不接收碰撞挤压，也不接收运动拉伸
       const 精灵 = 取精灵(r, 球色, true, 深色);
-      const pts = 生成轮廓点(r, 变形, 运动, true);
+      const pts = 生成轮廓点(r, undefined, undefined, true);
       const 轮廓路径 = 构建轮廓路径(pts);
 
       c.save();
@@ -750,7 +751,7 @@ function BubbleNode({
         c.save();
         c.strokeStyle = 强调环色;
         c.lineWidth = 强调环宽;
-        c.stroke(构建轮廓路径(生成轮廓点(r + 6, 变形, 运动, true)));
+        c.stroke(构建轮廓路径(生成轮廓点(r + 6, undefined, undefined, true)));
         c.restore();
       }
       c.restore();
@@ -944,42 +945,32 @@ function BubbleNode({
       const drive = 挤压 && 挤压.depth > 0.2
         ? Math.min(0.28 * rNow, 挤压.depth * 形变)
         : 0;
-      // 核心球驱动力打折，避免接触瞬间目标值骤变导致的突跳
-      const 核心驱动 = node.kind === 'core' ? drive * 0.7 : drive;
-      if (挤压 && drive > 0.2) {
-        if (node.kind === 'core') {
-          // 陨石不瞬间切换挤压方向，否则接触瞬间会像被“拧”一下
-          const 跟随 = Math.min(1, dt * 12);
-          果冻.nx += (挤压.nx - 果冻.nx) * 跟随;
-          果冻.ny += (挤压.ny - 果冻.ny) * 跟随;
-          const 长度 = Math.hypot(果冻.nx, 果冻.ny) || 1;
-          果冻.nx /= 长度;
-          果冻.ny /= 长度;
-        } else {
+
+      if (node.kind === 'core') {
+        // 核心思想球完全不形变：清掉残留的碰撞/运动形变状态
+        果冻.nx = 1;
+        果冻.ny = 0;
+        果冻.amp = 0;
+        果冻.vel = 0;
+      } else {
+        if (挤压 && drive > 0.2) {
           果冻.nx = 挤压.nx;
           果冻.ny = 挤压.ny;
         }
-      }
-      if (node.kind === 'core') {
-        // 一阶缓动：接触与回弹都平滑逼近目标，无超调，避免突然变形和“冒脚”
-        const 跟随 = 1 - Math.exp(-dt * 8);
-        果冻.amp += (核心驱动 - 果冻.amp) * 跟随;
-        果冻.vel = 0;
-        果冻.amp = Math.max(-0.1 * rNow, Math.min(0.28 * rNow, 果冻.amp));
-      } else {
         const 弹簧刚度 = 150 + (1 - 形变) * 160;
         const 弹簧阻尼 = 12 + (1 - 形变) * 8;
-        果冻.vel += ((核心驱动 - 果冻.amp) * 弹簧刚度 - 果冻.vel * 弹簧阻尼) * dt;
+        果冻.vel += ((drive - 果冻.amp) * 弹簧刚度 - 果冻.vel * 弹簧阻尼) * dt;
         果冻.amp += 果冻.vel * dt;
         果冻.amp = Math.max(-0.1 * rNow, Math.min(0.28 * rNow, 果冻.amp));
       }
-      if (核心驱动 === 0 && Math.abs(果冻.amp) < 0.03 && Math.abs(果冻.vel) < 0.2) {
+      if (drive === 0 && Math.abs(果冻.amp) < 0.03 && Math.abs(果冻.vel) < 0.2) {
         果冻.amp = 0;
         果冻.vel = 0;
       }
 
-      // —— 静止时的呼吸漂浮：轻微非等比缩放 + 小幅摇摆 ——
-      const idleFactor = hoveredRef.current || 拖拽 ? 0 : 1;
+      // —— 静止时的呼吸漂浮：核心球保持正圆轮廓，不做非等比缩放与摇摆 ——
+      const 是核心 = node.kind === 'core';
+      const idleFactor = !是核心 && !hoveredRef.current && !拖拽 ? 1 : 0;
       const idleX = 0.025 * Math.sin(t * 1.1 + phase) * idleFactor;
       const idleY = -0.02 * Math.sin(t * 1.1 + phase + 0.55) * idleFactor;
       const rot = 1.4 * Math.sin(t * 0.8 + phase) * idleFactor;
@@ -995,8 +986,8 @@ function BubbleNode({
         缩放弹.scale = 目标比例;
         缩放弹.vel = 0;
       }
-      // 与出生动画一样的交替挤压：弹大时横向略鼓，回弹时纵向略鼓
-      const 缩放晃动 = Math.max(-0.075, Math.min(0.075, 缩放弹.vel * 0.03));
+      // 与出生动画一样的交替挤压：核心球不做，普通球保留
+      const 缩放晃动 = 是核心 ? 0 : Math.max(-0.075, Math.min(0.075, 缩放弹.vel * 0.03));
       group.scaleX((1 + idleX) * 出生.x * 缩放弹.scale * (1 + 缩放晃动));
       group.scaleY((1 + idleY) * 出生.y * 缩放弹.scale * (1 - 缩放晃动 * 0.72));
       group.rotation(rot);
