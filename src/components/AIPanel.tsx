@@ -1,6 +1,19 @@
 import { useState, useRef, useEffect } from 'react';
 import { useMindStore } from '../store/useMindStore';
 import { askAI, stripProposalBlock } from '../services/ai';
+import { 星体编号, type AIMode, type AIScope, type IdeaNode } from '../types';
+
+/** 下拉框优先显示有效关键词，没有关键词时退回球名 */
+function 球显示名(node: IdeaNode): string {
+  const 有关键词 = !!node.keywords?.length && node.keywordsFor === node.text;
+  return 有关键词 ? node.keywords!.join(' · ') : node.text;
+}
+
+const 方式列表: { key: AIMode; label: string; hint: string }[] = [
+  { key: 'diverge', label: '思维发散', hint: '打开思路，生成多个新方向' },
+  { key: 'expand', label: '拓展思考', hint: '围绕当前范围深入分析、补充关联' },
+  { key: 'qa', label: '向 AI 提问', hint: '直接回答你的问题，不生成画布建议' },
+];
 
 export default function AIPanel() {
   const chat = useMindStore((s) => s.chat);
@@ -12,7 +25,14 @@ export default function AIPanel() {
   const setAIThinking = useMindStore((s) => s.setAIThinking);
   const addNode = useMindStore((s) => s.addNode);
   const addEdge = useMindStore((s) => s.addEdge);
+  const selectedId = useMindStore((s) => s.selectedId);
+  const nodes = useMindStore((s) => s.nodes);
   const [input, setInput] = useState('');
+  const [方式, set方式] = useState<AIMode>('diverge');
+  const [范围, set范围] = useState<AIScope>('canvas');
+  const [目标节点Id, set目标节点Id] = useState<string | null>(null);
+  const [节点下拉展开, set节点下拉展开] = useState(false);
+  const 节点下拉Ref = useRef<HTMLDivElement>(null);
   const [showConfig, setShowConfig] = useState(false);
   const [error, setError] = useState('');
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -21,9 +41,38 @@ export default function AIPanel() {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [chat, aiThinking]);
 
+  useEffect(() => {
+    if (!节点下拉展开) return;
+    const 关闭 = (e: MouseEvent) => {
+      if (节点下拉Ref.current && !节点下拉Ref.current.contains(e.target as Node)) {
+        set节点下拉展开(false);
+      }
+    };
+    const 按键 = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') set节点下拉展开(false);
+    };
+    window.addEventListener('mousedown', 关闭);
+    window.addEventListener('keydown', 按键);
+    return () => {
+      window.removeEventListener('mousedown', 关闭);
+      window.removeEventListener('keydown', 按键);
+    };
+  }, [节点下拉展开]);
+
+  // 单球范围：下拉框选中的球；未选过时优先用画布当前选中球，再退回第一个球
+  const 当前目标 = 范围 === 'node'
+    ? nodes.find((n) => n.id === 目标节点Id) ?? nodes.find((n) => n.id === selectedId) ?? nodes[0]
+    : undefined;
+  const 所有id = nodes.map((n) => n.id);
+  const 选项标签 = (n: IdeaNode) => `${星体编号(n.id, 所有id)} · ${球显示名(n)}`;
+
   const 发送 = async (text?: string) => {
     const content = (text ?? input).trim();
     if (!content || aiThinking) return;
+    if (范围 === 'node' && !当前目标) {
+      setError('画布上没有可选的球体，请先新建想法或切换为整张画布');
+      return;
+    }
     if (!config.apiKey) {
       setError('请先在设置中填入 API Key');
       setShowConfig(true);
@@ -34,7 +83,7 @@ export default function AIPanel() {
     setInput('');
     setAIThinking(true);
     try {
-      const result = await askAI(content);
+      const result = await askAI(content, { mode: 方式, scope: 范围, nodeId: 当前目标?.id });
       addChat({ role: 'assistant', content: result.text });
     } catch (e: any) {
       const msg = String(e?.message ?? e);
@@ -48,7 +97,9 @@ export default function AIPanel() {
   };
 
   const 应用最新建议 = () => {
-    const last = [...chat].reverse().find((m) => m.role === 'assistant');
+    const last = [...chat].reverse().find(
+      (m) => m.role === 'assistant' && /```json/i.test(m.content)
+    );
     if (!last) return;
     const jsonMatch = last.content.match(/```json\s*([\s\S]*?)```/i);
     if (!jsonMatch) { setError('最新回复中没有可应用的建议'); return; }
@@ -69,6 +120,8 @@ export default function AIPanel() {
       setError('建议格式解析失败');
     }
   };
+
+  const 有建议 = chat.some((m) => m.role === 'assistant' && /```json/i.test(m.content));
 
   return (
     <div className="panel ai-panel">
@@ -99,6 +152,87 @@ export default function AIPanel() {
         </div>
       )}
 
+      <div className="ai-controls">
+        <div className="ai-control-label">提问方式</div>
+        <div className="ai-choice-row">
+          {方式列表.map((m) => (
+            <button
+              key={m.key}
+              className={`ai-choice ${方式 === m.key ? 'active' : ''}`}
+              title={m.hint}
+              onClick={() => set方式(m.key)}
+            >
+              {m.label}
+            </button>
+          ))}
+        </div>
+        <div className="ai-control-label">作用范围</div>
+        <div className="ai-choice-row">
+          <button
+            className={`ai-choice ${范围 === 'node' ? 'active' : ''}`}
+            title="只让 AI 看当前选中的球及其直接关联"
+            onClick={() => set范围('node')}
+          >
+            单个球体
+          </button>
+          <button
+            className={`ai-choice ${范围 === 'canvas' ? 'active' : ''}`}
+            title="让 AI 阅读整张画布的所有想法和连线"
+            onClick={() => set范围('canvas')}
+          >
+            整张画布
+          </button>
+        </div>
+        {范围 === 'node' && (
+          <div className="ai-node-picker" ref={节点下拉Ref}>
+            <button
+              type="button"
+              className={`ai-node-select-btn ${节点下拉展开 ? 'open' : ''}`}
+              aria-haspopup="listbox"
+              aria-expanded={节点下拉展开}
+              onClick={() => set节点下拉展开((v) => !v)}
+            >
+              <span
+                className="ai-node-dot"
+                style={{ background: 当前目标?.color ?? 'transparent' }}
+                aria-hidden="true"
+              />
+              <span className="ai-node-select-text">
+                {当前目标 ? 选项标签(当前目标) : '选择要提问的球体'}
+              </span>
+              <span className="ai-node-chevron" aria-hidden="true">⌄</span>
+            </button>
+            {节点下拉展开 && (
+              <div className="ai-node-menu" role="listbox" aria-label="选择要提问的球体">
+                {nodes.length === 0 && <div className="ai-node-empty">暂无球体</div>}
+                {nodes.map((n) => (
+                  <button
+                    key={n.id}
+                    type="button"
+                    role="option"
+                    aria-selected={当前目标?.id === n.id}
+                    className={`ai-node-option ${当前目标?.id === n.id ? 'active' : ''}`}
+                    onClick={() => {
+                      set目标节点Id(n.id);
+                      set节点下拉展开(false);
+                    }}
+                  >
+                    <span className="ai-node-dot" style={{ background: n.color }} aria-hidden="true" />
+                    <span className="ai-node-option-text">{选项标签(n)}</span>
+                    <span className="ai-node-option-original">{n.text}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+            <div className="ai-scope-tip">
+              {当前目标
+                ? `当前球体：${当前目标.text} · ${星体编号(当前目标.id, 所有id)}`
+                : '画布上暂无球体'}
+            </div>
+          </div>
+        )}
+      </div>
+
       <div className="chat-list">
         {chat.length === 0 && (
           <div className="chat-welcome">
@@ -124,7 +258,7 @@ export default function AIPanel() {
         <div ref={bottomRef} />
       </div>
 
-      {chat.some((m) => m.role === 'assistant') && (
+      {有建议 && (
         <button className="apply-btn" onClick={应用最新建议}>将建议添加到画布</button>
       )}
 
@@ -141,7 +275,13 @@ export default function AIPanel() {
             if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); 发送(); }
           }}
         />
-        <button className="send-btn" onClick={() => 发送()} disabled={aiThinking}>发送</button>
+        <button
+          className="send-btn"
+          onClick={() => 发送()}
+          disabled={aiThinking || (范围 === 'node' && !当前目标)}
+        >
+          发送
+        </button>
       </div>
     </div>
   );

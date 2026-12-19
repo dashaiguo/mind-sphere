@@ -18,6 +18,12 @@ interface Props {
   connectMode: boolean;
   editing: boolean;
   hovered: boolean;
+  /** 由画布统一生成的“星体XXXX”编号，显示在主文字下方 */
+  星体编号文本: string;
+  /** 与当前选中球直接相连：显示强调环 */
+  关联?: boolean;
+  /** 有选中球但与它无关：平滑降低存在感 */
+  弱化?: boolean;
   新创建?: boolean;
   拖拽中?: boolean;
   舞台尺寸?: { width: number; height: number };
@@ -58,6 +64,18 @@ const PARTICLE_MAX = 32;
 const PARTICLE_INTERVAL = 0.018; // s，粒子生成间隔
 const RIPPLE_DURATION = 0.65; // s
 const 轮廓采样数 = 32;
+
+/**
+ * 主思想球的柔和陨石轮廓：用低频谐波叠加出不规则的块面，
+ * 曲线连续、没有尖角，碰撞形变时不会出现突兀的角被削掉或冒尖。
+ */
+function 陨石半径系数(θ: number): number {
+  const 波动 =
+    0.05 * Math.sin(3 * θ + 0.7) +
+    0.036 * Math.sin(2 * θ - 1.1) +
+    0.022 * Math.sin(5 * θ + 2.3);
+  return 0.9 + 波动;
+}
 
 /* ---------- 形变强度：与球体大小相关 ---------- */
 
@@ -165,16 +183,20 @@ function 排版关键词(关键词: string[], fontSize: number, 最大宽: numbe
 function 生成轮廓点(
   r: number,
   squash?: SquashInfo,
-  motion?: MotionInfo
+  motion?: MotionInfo,
+  是核心 = false
 ): [number, number][] {
   const pts: [number, number][] = [];
   const hasSquash = !!squash && Math.abs(squash.depth) >= 0.05;
   const hasMotion = !!motion && Math.abs(motion.amp) >= 0.0015;
+  const 基准 = (i: number) =>
+    是核心 ? r * 陨石半径系数((i / 轮廓采样数) * Math.PI * 2) : r;
 
   if (!hasSquash && !hasMotion) {
     for (let i = 0; i < 轮廓采样数; i++) {
       const θ = (i / 轮廓采样数) * Math.PI * 2;
-      pts.push([Math.cos(θ) * r, Math.sin(θ) * r]);
+      const 半径 = 基准(i);
+      pts.push([Math.cos(θ) * 半径, Math.sin(θ) * 半径]);
     }
     return pts;
   }
@@ -187,7 +209,9 @@ function 生成轮廓点(
     uy = squash.ny;
     px = -uy;
     py = ux;
-    depth = Math.max(-0.1 * r, Math.min(0.3 * r, squash.depth));
+    depth = 是核心
+      ? Math.max(-0.08 * r, Math.min(0.2 * r, squash.depth))
+      : Math.max(-0.1 * r, Math.min(0.3 * r, squash.depth));
     h = r - depth;
     压扁 = depth >= 0;
   }
@@ -197,13 +221,28 @@ function 生成轮廓点(
     const θ = (i / 轮廓采样数) * Math.PI * 2;
     const cosT = Math.cos(θ);
     const sinT = Math.sin(θ);
+    const 半径 = 基准(i);
     let x: number;
     let y: number;
 
     if (hasSquash) {
-      let along = r * cosT;
-      let perp = r * sinT;
-      if (压扁) {
+      let along = 半径 * cosT;
+      let perp = 半径 * sinT;
+      if (是核心) {
+        // 果冻塌陷：只做单调平滑的接触侧凹陷 + 极缓的宽鼓出，无窄峰、无尖脚
+        const k = depth / r;
+        const 前向 = Math.max(0, Math.min(1, (cosT + 1) / 2));
+        const 凹 = Math.pow(前向, 1.6);
+        const 鼓 = 前向 * (1 - 前向);
+        if (压扁) {
+          const 塌陷半径 = 半径 * (1 - k * 0.7 * 凹 + k * 0.1 * 鼓);
+          along = 塌陷半径 * cosT;
+          perp = 塌陷半径 * sinT;
+        } else {
+          along = 半径 * cosT;
+          perp = 半径 * sinT;
+        }
+      } else if (压扁) {
         if (cosT > 0 && along > h) along = h;
         perp *= 1 + 0.58 * (depth / r);
       } else {
@@ -213,14 +252,15 @@ function 生成轮廓点(
       x = ux * along + px * perp;
       y = uy * along + py * perp;
     } else {
-      x = r * cosT;
-      y = r * sinT;
+      x = 半径 * cosT;
+      y = 半径 * sinT;
     }
 
     if (hasMotion && m) {
       const along = x * m.nx + y * m.ny;
       const perp = -x * m.ny + y * m.nx;
-      const a = Math.max(-0.16, Math.min(0.26, m.amp));
+      const a原始 = Math.max(-0.16, Math.min(0.26, m.amp));
+      const a = 是核心 ? a原始 * 0.35 : a原始;
       const a2 = along * (1 + a);
       const p2 = perp * (1 - 0.5 * a);
       x = m.nx * a2 - m.ny * p2;
@@ -234,7 +274,7 @@ function 生成轮廓点(
   // 视觉上像“突然变大一下”。统一限制最大半径，保留形变方向但不放大体积。
   let 最大半径 = 0;
   for (const [px, py] of pts) 最大半径 = Math.max(最大半径, Math.hypot(px, py));
-  const 半径上限 = r * 1.02;
+  const 半径上限 = r * (是核心 ? 1.1 : 1.02);
   if (最大半径 > 半径上限) {
     const 比例 = 半径上限 / 最大半径;
     for (let i = 0; i < pts.length; i++) {
@@ -264,8 +304,11 @@ function 构建轮廓路径(pts: [number, number][]): Path2D {
 
 interface 球精灵 {
   r: number;
+  贴图半径: number;
   color: string;
   dpr: number;
+  核心: boolean;
+  深色: boolean;
   body: HTMLCanvasElement;
   sheen: HTMLCanvasElement;
   shadow: HTMLCanvasElement;
@@ -305,6 +348,11 @@ function 暗场球色(hex: string): string {
   return 混色(hex, [42, 48, 60], 0.46);
 }
 
+/** 主思想球的陨石基底：向暖褐压低明度，不采用普通球的冷白磨砂 */
+function 陨石磨砂色(hex: string): string {
+  return 混色(hex, [68, 46, 36], 0.22);
+}
+
 let 噪点纹理: HTMLCanvasElement | null = null;
 /** 固定种子的细噪点：叠加在磨砂表面避免渐变色带，只生成一次 */
 function 取噪点纹理(): HTMLCanvasElement {
@@ -325,33 +373,67 @@ function 取噪点纹理(): HTMLCanvasElement {
   return canvas;
 }
 
-function 生成球精灵(r: number, color: string, dpr: number): 球精灵 {
+function 生成球精灵(r: number, color: string, dpr: number, 是核心 = false, 深色 = false): 球精灵 {
   const 原色 = color;
-  color = 磨砂色(color);
+  color = 是核心 ? 陨石磨砂色(color) : 磨砂色(color);
   /* ---------- 本体：体积渐变 + 内阴影 + 底部透光焦散 + 弧形窗光 + 分段边缘光 ---------- */
-  const body = 创建离屏画布(r * 2, dpr);
+  // 核心球的贴图向外多留一圈，运行时再按当前轮廓裁剪，避免边缘压扁时被静态遮罩切掉
+  const 贴图半径 = 是核心 ? r * 1.12 : r;
+  const body = 创建离屏画布(贴图半径 * 2, dpr);
   const bc = body.c;
-  bc.translate(r, r);
+  bc.translate(贴图半径, 贴图半径);
   bc.save();
-  bc.beginPath();
-  bc.arc(0, 0, r, 0, Math.PI * 2);
-  bc.clip();
+  if (!是核心) {
+    bc.beginPath();
+    bc.arc(0, 0, r, 0, Math.PI * 2);
+    bc.clip();
+  }
 
   // 1) 磨砂基底：近乎平涂，只用极弱明暗维持层次，不做任何高光或反射
   const g = bc.createLinearGradient(-r * 0.7, -r * 0.7, r * 0.7, r * 0.7);
-  g.addColorStop(0, mixRgba(color, [255, 255, 255], 0.34, 1));
+  g.addColorStop(0, mixRgba(color, 是核心 ? [214, 180, 150] : [255, 255, 255], 是核心 ? 0.2 : 0.34, 1));
   g.addColorStop(0.55, rgba(color, 1));
-  g.addColorStop(1, mixRgba(color, [104, 112, 126], 0.1, 1));
+  g.addColorStop(1, mixRgba(color, 是核心 ? [46, 34, 28] : [104, 112, 126], 是核心 ? 0.26 : 0.1, 1));
   bc.fillStyle = g;
-  bc.fillRect(-r, -r, r * 2, r * 2);
+  bc.fillRect(-贴图半径, -贴图半径, 贴图半径 * 2, 贴图半径 * 2);
 
-  // 2) 1px 半透明白边：极简磨砂的唯一轮廓光，不含任何反射高光
-  const 边宽 = Math.max(1, r * 0.012);
-  bc.strokeStyle = 'rgba(255,255,255,0.72)';
-  bc.lineWidth = 边宽;
-  bc.beginPath();
-  bc.arc(0, 0, r - 边宽 / 2, 0, Math.PI * 2);
-  bc.stroke();
+  // 2) 主思想球：几处极淡陨石坑，只有近看才察觉，不破坏磨砂主题
+  if (是核心) {
+    const 坑位: [number, number, number][] = [
+      [-0.42, -0.3, 0.12],
+      [0.36, -0.16, 0.085],
+      [0.12, 0.4, 0.1],
+      [-0.26, 0.32, 0.06],
+      [0.48, 0.32, 0.05],
+    ];
+    for (const [ux, uy, ur] of 坑位) {
+      const cx = ux * r;
+      const cy = uy * r;
+      const cr = ur * r;
+      const cg = bc.createRadialGradient(cx - cr * 0.25, cy - cr * 0.25, cr * 0.1, cx, cy, cr);
+      cg.addColorStop(0, 'rgba(58,38,30,0.16)');
+      cg.addColorStop(1, 'rgba(58,38,30,0)');
+      bc.fillStyle = cg;
+      bc.beginPath();
+      bc.arc(cx, cy, cr, 0, Math.PI * 2);
+      bc.fill();
+      bc.strokeStyle = 'rgba(255,232,205,0.1)';
+      bc.lineWidth = Math.max(0.6, r * 0.006);
+      bc.beginPath();
+      bc.arc(cx, cy, cr * 0.86, Math.PI * 0.15, Math.PI * 1.25);
+      bc.stroke();
+    }
+  }
+
+  // 3) 普通球的细白边只在浅色模式保留；深色模式去掉白边，避免深色背景上一圈刺眼的亮轮廓
+  if (!是核心 && !深色) {
+    const 边宽 = Math.max(1, r * 0.012);
+    bc.strokeStyle = 'rgba(255,255,255,0.72)';
+    bc.lineWidth = 边宽;
+    bc.beginPath();
+    bc.arc(0, 0, r - 边宽 / 2, 0, Math.PI * 2);
+    bc.stroke();
+  }
 
   // 7) 细噪点：避免大面积渐变出现色带，让磨砂表面更真实
   bc.save();
@@ -360,7 +442,7 @@ function 生成球精灵(r: number, color: string, dpr: number): 球精灵 {
   const 纹理 = bc.createPattern(取噪点纹理(), 'repeat');
   if (纹理) {
     bc.fillStyle = 纹理;
-    bc.fillRect(-r, -r, r * 2, r * 2);
+    bc.fillRect(-贴图半径, -贴图半径, 贴图半径 * 2, 贴图半径 * 2);
   }
   bc.restore();
   bc.restore();
@@ -397,8 +479,11 @@ function 生成球精灵(r: number, color: string, dpr: number): 球精灵 {
 
   return {
     r,
+    贴图半径,
     color: 原色,
     dpr,
+    核心: 是核心,
+    深色,
     body: body.canvas,
     sheen: sheen.canvas,
     shadow: shadow.canvas,
@@ -413,6 +498,9 @@ function BubbleNode({
   connectMode,
   editing,
   hovered,
+  星体编号文本,
+  关联,
+  弱化,
   新创建,
   拖拽中,
   registerHandle,
@@ -446,6 +534,12 @@ function BubbleNode({
   selectedRef.current = selected;
   const sourceRef = useRef(isSource);
   sourceRef.current = isSource;
+  const 关联Ref = useRef(!!关联);
+  关联Ref.current = !!关联;
+  // 邻接高亮 / 无关弱化都走平滑过渡，避免点击瞬间整片球突然明暗跳变
+  const 目标透明度Ref = useRef(弱化 ? 0.3 : 1);
+  const 当前透明度Ref = useRef(目标透明度Ref.current);
+  目标透明度Ref.current = 弱化 ? 0.3 : 1;
   const radiusRef = useRef(node.radius);
   // 绘制/排版半径按档位量化：滑块连续变化时复用同一张精灵和文字缓存，
   // 实际视觉尺寸由弹簧比例精确跟随真实半径，不会先缩后跳。
@@ -579,13 +673,22 @@ function BubbleNode({
   };
 
   /** 取当前尺寸/颜色的离屏精灵（尺寸、颜色或屏幕像素比变化时重建） */
-  const 取精灵 = (r: number, color: string): 球精灵 => {
+  const 取精灵 = (r: number, color: string, 是核心: boolean, 深色: boolean): 球精灵 => {
     // 球体是柔和渐变，1.5x 已足够清晰；接近 500px 的大球再降到 1x，避免离屏贴图过大
     const 设备dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
     const dpr = Math.min(1.5, 设备dpr, Math.max(1, 320 / r));
     const cur = 精灵Ref.current;
-    if (cur && cur.r === r && cur.color === color && cur.dpr === dpr) return cur;
-    const next = 生成球精灵(r, color, dpr);
+    if (
+      cur &&
+      cur.r === r &&
+      cur.color === color &&
+      cur.dpr === dpr &&
+      cur.核心 === 是核心 &&
+      cur.深色 === 深色
+    ) {
+      return cur;
+    }
+    const next = 生成球精灵(r, color, dpr, 是核心, 深色);
     精灵Ref.current = next;
     return next;
   };
@@ -600,10 +703,62 @@ function BubbleNode({
     const 球色 = 混合档 > 0.001 ? 混色(color, parseHex(暗场球色(color)), 混合档) : color;
     const 变形 = 取当前形变();
     const 运动 = 取运动状态();
+    const 深色 = 暗色混合Ref.current > 0.5;
     const active = selectedRef.current || sourceRef.current;
+    const 强调 = active || 关联Ref.current;
+    // 选中球与直接邻接球用冷蓝强调环；连线起点保留原来的中性灰环
+    const 强调环色 =
+      关联Ref.current || selectedRef.current
+        ? 深色
+          ? 'rgba(150,205,255,0.82)'
+          : 'rgba(10,132,255,0.62)'
+        : sourceRef.current
+          ? 'rgba(92,108,132,0.7)'
+          : 'rgba(90,98,112,0.5)';
+    const 强调环宽 = selectedRef.current || 关联Ref.current ? 1.9 : 1.25;
+    const 是核心 = node.kind === 'core';
+
+    if (是核心) {
+      // 核心球始终用同一套矢量轮廓绘制：接触与否只是同一路径上的平滑凹陷，
+      // 不会出现两套渲染路径来回切换导致的轮廓突变（冒角 / 削角）
+      const 精灵 = 取精灵(r, 球色, true, 深色);
+      const pts = 生成轮廓点(r, 变形, 运动, true);
+      const 轮廓路径 = 构建轮廓路径(pts);
+
+      c.save();
+      // 投影（固定的椭圆柔和影）
+      c.drawImage(精灵.shadow, -r * 1.25, -r * 1.25, r * 2.5, r * 2.5);
+
+      c.save();
+      c.clip(轮廓路径);
+      c.drawImage(
+        精灵.body,
+        -精灵.贴图半径,
+        -精灵.贴图半径,
+        精灵.贴图半径 * 2,
+        精灵.贴图半径 * 2
+      );
+      c.restore();
+
+      if (!深色) {
+        c.strokeStyle = 'rgba(255,255,255,0.72)';
+        c.lineWidth = Math.max(1, r * 0.012);
+        c.stroke(轮廓路径);
+      }
+
+      if (强调) {
+        c.save();
+        c.strokeStyle = 强调环色;
+        c.lineWidth = 强调环宽;
+        c.stroke(构建轮廓路径(生成轮廓点(r + 6, 变形, 运动, true)));
+        c.restore();
+      }
+      c.restore();
+      return;
+    }
 
     if (!变形) {
-      const 精灵 = 取精灵(r, 球色);
+      const 精灵 = 取精灵(r, 球色, false, 深色);
       const a = Math.max(-0.16, Math.min(0.26, 运动.amp));
       const 有运动 = Math.abs(a) >= 0.0015;
 
@@ -630,13 +785,13 @@ function BubbleNode({
       }
       c.drawImage(精灵.body, -r, -r, r * 2, r * 2);
 
-      // 选中 / 连线起点：极细中性色环，不用发光
-      if (active) {
+      // 选中 / 邻接球：冷蓝强调环；连线起点：中性灰环
+      if (强调) {
         c.save();
+        c.strokeStyle = 强调环色;
+        c.lineWidth = 强调环宽;
         c.beginPath();
         c.arc(0, 0, r + 6, 0, Math.PI * 2);
-        c.strokeStyle = sourceRef.current ? 'rgba(92,108,132,0.7)' : 'rgba(90,98,112,0.5)';
-        c.lineWidth = 1.25;
         c.stroke();
         c.restore();
       }
@@ -646,15 +801,14 @@ function BubbleNode({
     }
 
     // 以下为接触压扁 / 回弹时的绘制：裁剪到变形轮廓 + 贴球体精灵，保持果冻形变质感
-    const pts = 生成轮廓点(r, 变形, 运动);
+    const pts = 生成轮廓点(r, 变形, 运动, false);
     const 轮廓路径 = 构建轮廓路径(pts);
     let 最大半径 = r;
     for (let i = 0; i < pts.length; i++) {
       const rad = Math.hypot(pts[i][0], pts[i][1]);
       if (rad > 最大半径) 最大半径 = rad;
     }
-    const 贴图边长 = 最大半径 * 2;
-    const 精灵 = 取精灵(r, 球色);
+    const 精灵 = 取精灵(r, 球色, false, 深色);
 
     c.save();
 
@@ -664,24 +818,32 @@ function BubbleNode({
     // 果冻本体（裁剪到变形轮廓内）
     c.save();
     c.clip(轮廓路径);
-    c.drawImage(精灵.body, -贴图边长 / 2, -贴图边长 / 2, 贴图边长, 贴图边长);
+    c.drawImage(
+      精灵.body,
+      -精灵.贴图半径,
+      -精灵.贴图半径,
+      精灵.贴图半径 * 2,
+      精灵.贴图半径 * 2
+    );
     c.restore(); // 结束裁剪
 
-    // 沿变形轮廓的分段边缘光（左上亮、右下压深），替代整圈均匀白描边
-    const 轮廓边光 = c.createLinearGradient(-最大半径, -最大半径, 最大半径, 最大半径);
-    轮廓边光.addColorStop(0, 'rgba(255,255,255,0.62)');
-    轮廓边光.addColorStop(0.45, 'rgba(255,255,255,0.16)');
-    轮廓边光.addColorStop(1, mixRgba(球色, [8, 12, 30], 0.58, 0.34));
-    c.strokeStyle = 轮廓边光;
-    c.lineWidth = Math.max(1.2, r * 0.03);
-    c.stroke(轮廓路径);
+    // 沿变形轮廓的分段边缘光只在浅色模式保留；深色模式完全去掉白描边
+    if (!深色) {
+      const 轮廓边光 = c.createLinearGradient(-最大半径, -最大半径, 最大半径, 最大半径);
+      轮廓边光.addColorStop(0, 'rgba(255,255,255,0.62)');
+      轮廓边光.addColorStop(0.45, 'rgba(255,255,255,0.16)');
+      轮廓边光.addColorStop(1, mixRgba(球色, [8, 12, 30], 0.58, 0.34));
+      c.strokeStyle = 轮廓边光;
+      c.lineWidth = Math.max(1.2, r * 0.03);
+      c.stroke(轮廓路径);
+    }
 
-    // 选中 / 连线起点：沿变形轮廓的极细中性色环
-    if (active) {
+    // 选中 / 邻接球：沿变形轮廓画强调环；连线起点：中性灰环
+    if (强调) {
       c.save();
-      const 高亮路径 = 构建轮廓路径(生成轮廓点(r + 6, 变形, 运动));
-      c.strokeStyle = sourceRef.current ? 'rgba(92,108,132,0.7)' : 'rgba(90,98,112,0.5)';
-      c.lineWidth = 1.25;
+      const 高亮路径 = 构建轮廓路径(生成轮廓点(r + 6, 变形, 运动, false));
+      c.strokeStyle = 强调环色;
+      c.lineWidth = 强调环宽;
       c.stroke(高亮路径);
       c.restore();
     }
@@ -689,11 +851,28 @@ function BubbleNode({
     c.restore();
   };
 
-  /** 命中区域：随轮廓适当放宽一点，保证拖拽好抓 */
+  /** 命中区域：随轮廓适当放宽一点，保证拖拽好抓；核心球跟随陨石轮廓 */
   const 命中区域 = (ctx: Konva.Context, shape: Konva.Shape) => {
-    ctx.beginPath();
-    ctx.arc(0, 0, 绘制半径Ref.current + 3, 0, Math.PI * 2, false);
-    ctx.closePath();
+    const 半径 = 绘制半径Ref.current + 3;
+    if (node.kind === 'core') {
+      const pts = 生成轮廓点(半径, undefined, undefined, true);
+      const n = pts.length;
+      const 末 = pts[n - 1];
+      const 首 = pts[0];
+      const hc = ctx as any;
+      hc.beginPath();
+      hc.moveTo((末[0] + 首[0]) / 2, (末[1] + 首[1]) / 2);
+      for (let i = 0; i < n; i++) {
+        const p = pts[i];
+        const next = pts[(i + 1) % n];
+        hc.quadraticCurveTo(p[0], p[1], (p[0] + next[0]) / 2, (p[1] + next[1]) / 2);
+      }
+      hc.closePath();
+    } else {
+      ctx.beginPath();
+      ctx.arc(0, 0, 半径, 0, Math.PI * 2, false);
+      ctx.closePath();
+    }
     ctx.fillStrokeShape(shape);
   };
 
@@ -703,6 +882,16 @@ function BubbleNode({
     if (!group) return;
     const dt = Math.min(0.05, Math.max(0.001, (now - 上次帧时Ref.current) / 1000));
     上次帧时Ref.current = now;
+
+    // 邻接高亮 / 无关弱化：用指数缓动平滑过渡，点击或取消选中时不会整片突然跳变
+    const 当前透明度 = 当前透明度Ref.current;
+    const 目标透明度 = 目标透明度Ref.current;
+    if (Math.abs(当前透明度 - 目标透明度) > 0.002) {
+      const 跟随 = 1 - Math.exp(-dt * 9);
+      const 下一步 = 当前透明度 + (目标透明度 - 当前透明度) * 跟随;
+      当前透明度Ref.current = Math.abs(目标透明度 - 下一步) < 0.002 ? 目标透明度 : 下一步;
+      group.opacity(当前透明度Ref.current);
+    }
 
     // 主题色渐变：避免切换瞬间球体颜色跳变
     const 目标混合 = 深色模式Ref.current ? 1 : 0;
@@ -755,16 +944,36 @@ function BubbleNode({
       const drive = 挤压 && 挤压.depth > 0.2
         ? Math.min(0.28 * rNow, 挤压.depth * 形变)
         : 0;
+      // 核心球驱动力打折，避免接触瞬间目标值骤变导致的突跳
+      const 核心驱动 = node.kind === 'core' ? drive * 0.7 : drive;
       if (挤压 && drive > 0.2) {
-        果冻.nx = 挤压.nx;
-        果冻.ny = 挤压.ny;
+        if (node.kind === 'core') {
+          // 陨石不瞬间切换挤压方向，否则接触瞬间会像被“拧”一下
+          const 跟随 = Math.min(1, dt * 12);
+          果冻.nx += (挤压.nx - 果冻.nx) * 跟随;
+          果冻.ny += (挤压.ny - 果冻.ny) * 跟随;
+          const 长度 = Math.hypot(果冻.nx, 果冻.ny) || 1;
+          果冻.nx /= 长度;
+          果冻.ny /= 长度;
+        } else {
+          果冻.nx = 挤压.nx;
+          果冻.ny = 挤压.ny;
+        }
       }
-      const 弹簧刚度 = 150 + (1 - 形变) * 160;
-      const 弹簧阻尼 = 12 + (1 - 形变) * 8;
-      果冻.vel += ((drive - 果冻.amp) * 弹簧刚度 - 果冻.vel * 弹簧阻尼) * dt;
-      果冻.amp += 果冻.vel * dt;
-      果冻.amp = Math.max(-0.1 * rNow, Math.min(0.28 * rNow, 果冻.amp));
-      if (drive === 0 && Math.abs(果冻.amp) < 0.03 && Math.abs(果冻.vel) < 0.2) {
+      if (node.kind === 'core') {
+        // 一阶缓动：接触与回弹都平滑逼近目标，无超调，避免突然变形和“冒脚”
+        const 跟随 = 1 - Math.exp(-dt * 8);
+        果冻.amp += (核心驱动 - 果冻.amp) * 跟随;
+        果冻.vel = 0;
+        果冻.amp = Math.max(-0.1 * rNow, Math.min(0.28 * rNow, 果冻.amp));
+      } else {
+        const 弹簧刚度 = 150 + (1 - 形变) * 160;
+        const 弹簧阻尼 = 12 + (1 - 形变) * 8;
+        果冻.vel += ((核心驱动 - 果冻.amp) * 弹簧刚度 - 果冻.vel * 弹簧阻尼) * dt;
+        果冻.amp += 果冻.vel * dt;
+        果冻.amp = Math.max(-0.1 * rNow, Math.min(0.28 * rNow, 果冻.amp));
+      }
+      if (核心驱动 === 0 && Math.abs(果冻.amp) < 0.03 && Math.abs(果冻.vel) < 0.2) {
         果冻.amp = 0;
         果冻.vel = 0;
       }
@@ -904,14 +1113,15 @@ function BubbleNode({
     }
 
   const handleMouseDown = (e: KonvaEventObject<MouseEvent>) => {
-    if (connectMode || editing) return;
+    // 连线模式也允许按下/拖动：拖动由 刚拖拽过Ref 抑制后续 click，不会误设连线起点
+    if (editing) return;
     e.cancelBubble = true;
     groupRef.current?.moveToTop();
     onPointerDown(node.id);
   };
 
   const handleTouchStart = (e: KonvaEventObject<TouchEvent>) => {
-    if (connectMode || editing) return;
+    if (editing) return;
     e.cancelBubble = true;
     groupRef.current?.moveToTop();
     onPointerDown(node.id);
@@ -922,7 +1132,7 @@ function BubbleNode({
   // —— 球内文字：优先显示 AI 提取的关键词，未提取或原文已变时降级显示原文；关键词按整词折行 ——
   // 字号、行高、字距、换行宽度全部按球体半径等比缩放：小球字小、大球字大，排版比例保持一致
   const 有关键词 = !!node.keywords?.length && node.keywordsFor === node.text;
-  const 标签宽 = Math.max(8, Math.round(r * 1.68));
+  const 标签宽 = Math.max(8, Math.round(r * (node.kind === 'core' ? 1.5 : 1.68)));
   const 标签字号 = r * 0.26;
   const 标签行高 = 标签字号 * 1.38;
   const 标签字距 = 标签字号 * (有关键词 ? 0.05 : 0.02);
@@ -933,7 +1143,9 @@ function BubbleNode({
     ? Math.min(3, Math.max(1, 标签文案.split('\n').length))
     : 2;
   const 标签高 = 标签行高 * 标签行数;
-  const { fill: 标签色, 浅色: 浅色字 } = 球内文字色(node.color, 深色模式);
+  const { fill: 标签色, 浅色: 浅色字 } = node.kind === 'core'
+    ? { fill: 'rgba(255,255,255,0.96)', 浅色: true }
+    : 球内文字色(node.color, 深色模式);
 
   // 文案 / 尺寸 / 颜色变化时重建缓存位图；位置由 Group 跟随主循环移动，无需每帧校正
   useLayoutEffect(() => {
@@ -1068,6 +1280,23 @@ function BubbleNode({
           wrap="word"
           ellipsis
         />
+
+        {/* 星体编号：主文字下方的小字，同名球也能直接区分 */}
+        {r >= 28 && (
+          <Text
+            x={-标签宽 / 2}
+            y={标签高 / 2 + 标签字号 * 0.12}
+            width={标签宽}
+            text={星体编号文本}
+            align="center"
+            fontSize={Math.max(6, 标签字号 * 0.42)}
+            fontFamily='-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif'
+            letterSpacing={1}
+            fill={标签色}
+            opacity={editing ? 0 : 浅色字 ? 0.72 : 0.58}
+            listening={false}
+          />
+        )}
       </Group>
     </>
   );
@@ -1078,6 +1307,7 @@ function 属性相同(prev: Props, next: Props) {
   return (
     prev.node.id === next.node.id &&
     prev.node.text === next.node.text &&
+    prev.node.kind === next.node.kind &&
     prev.node.color === next.node.color &&
     prev.node.radius === next.node.radius &&
     prev.node.keywords === next.node.keywords &&
@@ -1087,6 +1317,9 @@ function 属性相同(prev: Props, next: Props) {
     prev.connectMode === next.connectMode &&
     prev.editing === next.editing &&
     prev.hovered === next.hovered &&
+    prev.星体编号文本 === next.星体编号文本 &&
+    prev.关联 === next.关联 &&
+    prev.弱化 === next.弱化 &&
     prev.新创建 === next.新创建 &&
     prev.拖拽中 === next.拖拽中 &&
     prev.舞台尺寸 === next.舞台尺寸 &&

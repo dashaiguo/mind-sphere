@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ChangeEvent } from 'react';
-import IdeaCanvas, { type IdeaCanvasHandle } from './components/IdeaCanvas';
+import IdeaCanvas, { type IdeaCanvasHandle, type 连线方式 } from './components/IdeaCanvas';
 import DetailPanel from './components/DetailPanel';
 import AIPanel from './components/AIPanel';
 import { useMindStore } from './store/useMindStore';
@@ -15,7 +15,8 @@ export default function App() {
   const addNode = useMindStore((s) => s.addNode);
   const importCanvas = useMindStore((s) => s.importCanvas);
   const clearCanvas = useMindStore((s) => s.clearCanvas);
-  const [连线模式, set连线模式] = useState(false);
+  const [连线模式, set连线模式] = useState<连线方式>('off');
+  const 结束连线 = useCallback(() => set连线模式('off'), []);
   const [尺寸, set尺寸] = useState({ width: 900, height: 700 });
   const canvasHostRef = useRef<HTMLDivElement>(null);
   const 画布Ref = useRef<IdeaCanvasHandle>(null);
@@ -65,12 +66,13 @@ export default function App() {
 
   const 清空画布 = () => {
     const { nodes, edges } = useMindStore.getState();
-    if (nodes.length === 0 && edges.length === 0) return;
+    const 普通想法数 = nodes.filter((n) => n.kind !== 'core').length;
+    if (普通想法数 === 0 && edges.length === 0) return;
     if (!window.confirm(
-      `确定清空画布吗？将删除 ${nodes.length} 个想法和 ${edges.length} 条连线，且无法撤销。`
+      `确定清空画布吗？将删除 ${普通想法数} 个想法和 ${edges.length} 条连线，仅保留主思想球，且无法撤销。`
     )) return;
     clearCanvas();
-    set连线模式(false);
+    set连线模式('off');
   };
 
   useEffect(() => 初始化关键词提取(), []);
@@ -115,10 +117,18 @@ export default function App() {
           </button>
           <button className="btn btn-primary" onClick={居中新建想法}>新想法</button>
           <button
-            className={`btn ${连线模式 ? 'btn-active' : 'btn-ghost'}`}
-            onClick={() => set连线模式((v) => !v)}
+            className={`btn ${连线模式 === 'single' ? 'btn-active' : 'btn-ghost'}`}
+            onClick={() => set连线模式((v) => (v === 'single' ? 'off' : 'single'))}
+            title="点击两个球建立一条连线后自动退出"
           >
-            {连线模式 ? '退出连线' : '连线'}
+            {连线模式 === 'single' ? '退出单次' : '单次连线'}
+          </button>
+          <button
+            className={`btn ${连线模式 === 'continuous' ? 'btn-active' : 'btn-ghost'}`}
+            onClick={() => set连线模式((v) => (v === 'continuous' ? 'off' : 'continuous'))}
+            title="可连续建立多条连线，Esc 退出"
+          >
+            {连线模式 === 'continuous' ? '退出连续' : '连续连线'}
           </button>
           <button className="btn btn-ghost" onClick={导出画布} title="把当前画布导出为 JSON 文件">
             导出
@@ -145,7 +155,12 @@ export default function App() {
 
       <div className="workspace">
         <main className="canvas-host" ref={canvasHostRef}>
-          <IdeaCanvas ref={画布Ref} 舞台尺寸={尺寸} 连线模式={连线模式} />
+          <IdeaCanvas
+            ref={画布Ref}
+            舞台尺寸={尺寸}
+            连线模式={连线模式}
+            on结束连线={结束连线}
+          />
         </main>
         <aside className="side-panel">
           <DetailPanel />

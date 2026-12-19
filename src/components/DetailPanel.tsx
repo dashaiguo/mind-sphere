@@ -1,5 +1,5 @@
 import { useMindStore } from '../store/useMindStore';
-import { MAX_RADIUS, PALETTE } from '../types';
+import { MAX_RADIUS, PALETTE, 星体编号 } from '../types';
 import { 提取单个节点关键词 } from '../services/keywords';
 
 export default function DetailPanel() {
@@ -39,7 +39,9 @@ export default function DetailPanel() {
     <div className="panel detail-panel">
       <div className="panel-title">
         想法详情
-        <span className="badge">{node.kind === 'ai' ? 'AI 生成' : '我的想法'}</span>
+        <span className="badge">
+          {node.kind === 'core' ? '主思想球' : node.kind === 'ai' ? 'AI 生成' : '我的想法'}
+        </span>
       </div>
 
       <label className="field-label">内容</label>
@@ -112,6 +114,7 @@ export default function DetailPanel() {
       />
 
       <div className="divider" />
+      <div className="meta-row"><span>星体编号</span><span>{星体编号(node.id, nodes.map((n) => n.id))}</span></div>
       <div className="meta-row"><span>连线关系</span><span>{关联数} 个</span></div>
       <div className="relation-list">
         {关系列表.length === 0 && <p className="muted">暂无关联</p>}
@@ -120,9 +123,15 @@ export default function DetailPanel() {
         ))}
       </div>
 
-      <button className="btn btn-danger" onClick={() => removeNode(node.id)}>
-        删除这个想法
-      </button>
+      {node.kind === 'core' ? (
+        <button className="btn btn-danger" disabled title="主思想球会一直存在，无法删除">
+          主思想球不可删除
+        </button>
+      ) : (
+        <button className="btn btn-danger" onClick={() => removeNode(node.id)}>
+          删除这个想法
+        </button>
+      )}
     </div>
   );
 }

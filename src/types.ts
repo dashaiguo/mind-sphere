@@ -1,4 +1,4 @@
-export type NodeKind = 'idea' | 'ai';
+export type NodeKind = 'idea' | 'ai' | 'core';
 
 /** 球体半径范围（像素），细节面板滑块与本地/导入数据共用同一上限 */
 export const MIN_RADIUS = 16;
@@ -30,6 +30,11 @@ export interface ChatMessage {
   content: string;
 }
 
+/** AI 提问方式：发散新想法 / 围绕对象深入拓展 / 直接问答 */
+export type AIMode = 'diverge' | 'expand' | 'qa';
+/** AI 作用范围：当前选中的单个球，或整张画布 */
+export type AIScope = 'node' | 'canvas';
+
 export interface AIConfig {
   baseUrl: string;
   apiKey: string;
@@ -43,6 +48,9 @@ export interface AIProposal {
   newIdeas: { text: string; connectTo?: string[] }[];
 }
 
+/** 主思想球专属配色：陨石铜，和普通调色板区分但同时保持低饱和磨砂感 */
+export const 核心球色 = '#b87345';
+
 export const PALETTE = [
   '#e8a05b', // 蜜桃橙
   '#6b9fd3', // 雾霭蓝
@@ -53,6 +61,21 @@ export const PALETTE = [
   '#dd8872', // 陶土橘
   '#7bb2c9', // 雾天空青
 ];
+
+/**
+ * 由节点 id 稳定派生一个“星体XXXX”编号：同一个球在任何页面刷新后编号不变，
+ * 同名球也能靠它区分。编号取 id 尾段，冲突时自动加长。
+ */
+export function 星体编号(id: string, allIds: string[] = []): string {
+  const 清洗 = (v: string) => v.replace(/[^a-zA-Z0-9]/g, '').toUpperCase() || '0000';
+  const 本球 = 清洗(id);
+  for (let 长度 = 4; 长度 <= Math.min(8, 本球.length); 长度++) {
+    const 码 = 本球.slice(-长度);
+    const 冲突 = allIds.some((other) => other !== id && 清洗(other).endsWith(码));
+    if (!冲突) return `星体${码}`;
+  }
+  return `星体${本球}`;
+}
 
 /** 校验是否为完整的 #rrggbb 色值 */
 export function 是完整色值(hex: unknown): hex is string {

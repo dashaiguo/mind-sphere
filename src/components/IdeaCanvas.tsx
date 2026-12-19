@@ -3,12 +3,16 @@ import Konva from 'konva';
 import { Stage, Layer, Line, Shape } from 'react-konva';
 import type { KonvaEventObject } from 'konva/lib/Node';
 import { useMindStore, 画布世界, 画布边距, 约束到画布, 扩展画布世界 } from '../store/useMindStore';
-import type { IdeaNode } from '../types';
+import { 星体编号, type IdeaNode } from '../types';
 import BubbleNode, { type BubbleHandle } from './BubbleNode';
+
+/** off = 普通模式；single = 连一条后自动退出；continuous = 可连续建立多条 */
+export type 连线方式 = 'off' | 'single' | 'continuous';
 
 interface Props {
   舞台尺寸: { width: number; height: number };
-  连线模式: boolean;
+  连线模式: 连线方式;
+  on结束连线: () => void;
 }
 
 export interface IdeaCanvasHandle {
@@ -76,6 +80,8 @@ interface 视图状态 {
 
 const 最小缩放 = 0.3;
 const 最大缩放 = 3;
+/** 与 Konva 默认 dblClickWindow 一致：两次单击间隔在此窗口内才算连击 */
+const 双击窗口 = 400;
 
 function 夹取(v: number, 最小: number, 最大: number) {
   return Math.max(最小, Math.min(最大, v));
@@ -103,7 +109,7 @@ function 限制视图(v: 视图状态, 舞台宽: number, 舞台高: number): �
 }
 
 const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
-  { 舞台尺寸, 连线模式 },
+  { 舞台尺寸, 连线模式, on结束连线 },
   ref
 ) {
   const nodes = useMindStore((s) => s.nodes);
@@ -115,6 +121,7 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
   const addEdge = useMindStore((s) => s.addEdge);
   const removeNode = useMindStore((s) => s.removeNode);
   const updateNode = useMindStore((s) => s.updateNode);
+  const 连线中 = 连线模式 !== 'off';
 
   const [连线起点, set连线起点] = useState<string | null>(null);
   const [鼠标位置, set鼠标位置] = useState<{ x: number; y: number } | null>(null);
@@ -144,6 +151,10 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
   } | null>(null);
   // 本次按下是否已经变成拖动：用于阻止拖动结束时的 click 选中并弹出卡片
   const 刚拖拽过Ref = useRef(false);
+  // Konva 的双击窗口是全局的（不区分两次点击的目标），所以自己记录空白单击，
+  // 只有两次都落在空白、且时间与位置都接近时才允许“双击空白新建”
+  const 空白单击Ref = useRef<{ x: number; y: number; time: number } | null>(null);
+  const 空白双击Ref = useRef(false);
   const 编辑中Ref = useRef<string | null>(null);
   const 悬停中Ref = useRef<string | null>(null);
   // 指针当前停在哪个球的悬停卡片上（含透明悬停桥）；离开计时到点时若仍停在卡片上则不清除悬停
@@ -166,8 +177,18 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
     startViewY: number;
     moved: boolean;
   } | null>(null);
-  const 连线模式Ref = useRef(连线模式);
-  连线模式Ref.current = 连线模式;
+  // 进入/退出连线模式都清掉普通选中与起点：连线过程不该继承旧的高亮状态
+  useEffect(() => {
+    selectNode(null);
+    set连线起点(null);
+    // 连线模式不弹悬停卡片，清掉普通模式残留的悬停状态与计时
+    if (悬停离开计时Ref.current !== null) {
+      window.clearTimeout(悬停离开计时Ref.current);
+      悬停离开计时Ref.current = null;
+    }
+    set悬停中(null);
+    卡片悬停Ref.current = null;
+  }, [连线模式, selectNode]);
 
   const 应用视图 = useCallback((next: 视图状态) => {
     const { width, height } = 尺寸Ref.current;
@@ -236,16 +257,27 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
   const 节点映射Ref = useRef<Record<string, IdeaNode>>({});
   const 深色模式Ref = useRef(深色模式);
   const 连线列表Ref = useRef(edges);
-  const 高亮Ref = useRef<{ selectedId: string | null; 连线起点: string | null }>({
+  const 高亮Ref = useRef<{ selectedId: string | null; 连线起点: string | null; 焦点: string | null }>({
     selectedId: null,
     连线起点: null,
+    焦点: null,
   });
   const 节点映射: Record<string, IdeaNode> = {};
   for (const n of nodes) 节点映射[n.id] = n;
   节点映射Ref.current = 节点映射;
   深色模式Ref.current = 深色模式;
   连线列表Ref.current = edges;
-  高亮Ref.current = { selectedId, 连线起点 };
+  // 焦点球：连线模式只认起点，绝不回退到 selectedId，
+  // 否则连线结束后会沿用旧选中球，把与本次连线无关的邻居也点亮。
+  const 焦点 = 连线中 ? 连线起点 : selectedId;
+  const 关联节点 = new Set<string>();
+  if (焦点) {
+    for (const edge of edges) {
+      if (edge.from === 焦点) 关联节点.add(edge.to);
+      else if (edge.to === 焦点) 关联节点.add(edge.from);
+    }
+  }
+  高亮Ref.current = { selectedId, 连线起点, 焦点 };
 
   编辑中Ref.current = 编辑中;
   悬停中Ref.current = 悬停中;
@@ -283,7 +315,7 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
     if (!连线.length) return;
     const 映射 = 节点映射Ref.current;
     const 位置 = 位置Ref.current;
-    const { selectedId: 选中, 连线起点: 起点 } = 高亮Ref.current;
+    const { 焦点 } = 高亮Ref.current;
 
     c.save();
     c.lineCap = 'round';
@@ -296,11 +328,9 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
       const pb = 位置[edge.to] ?? to;
       const geo = 生成连线几何(pa.x, pa.y, from.radius, pb.x, pb.y, to.radius);
       if (!geo) continue;
-      const active =
-        选中 === from.id ||
-        选中 === to.id ||
-        起点 === from.id ||
-        起点 === to.id;
+      const active = 焦点 === from.id || 焦点 === to.id;
+      // 有焦点时，非直接相连的线大幅淡出，突出焦点球的一跳邻接关系
+      c.globalAlpha = 焦点 && !active ? 0.14 : 1;
 
       // 浅色底用白色描边垫底；深色底改为冷灰描边，让线仍然清晰但不刺眼
       const 暗色 = 深色模式Ref.current;
@@ -308,7 +338,7 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
       c.moveTo(geo.ax, geo.ay);
       c.quadraticCurveTo(geo.mx, geo.my, geo.bx, geo.by);
       c.strokeStyle = 暗色 ? 'rgba(156,174,204,0.28)' : 'rgba(255,255,255,0.55)';
-      c.lineWidth = active ? 4.2 : 3.2;
+      c.lineWidth = active ? 4.8 : 3.2;
       c.stroke();
 
       // 两端颜色渐变的细曲线
@@ -320,7 +350,7 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
       c.moveTo(geo.ax, geo.ay);
       c.quadraticCurveTo(geo.mx, geo.my, geo.bx, geo.by);
       c.strokeStyle = grad;
-      c.lineWidth = active ? 2.2 : 1.5;
+      c.lineWidth = active ? 2.6 : 1.5;
       c.stroke();
 
       // 端点小圆点
@@ -346,6 +376,8 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
         if (!平移.moved && Math.hypot(dx, dy) > 3) {
           平移.moved = true;
           set正在平移(true);
+          空白单击Ref.current = null;
+          空白双击Ref.current = false;
         }
         if (平移.moved) {
           const v = 视图Ref.current;
@@ -364,6 +396,8 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
         d.移动过 = true;
         // Konva 在 pointerup 目标阶段就触发 click，早于 window 的 pointerup，因此这里立即标记
         刚拖拽过Ref.current = true;
+        空白单击Ref.current = null;
+        空白双击Ref.current = false;
       }
     };
     const 松开 = () => {
@@ -373,9 +407,11 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
         if (平移.moved) {
           set正在平移(false);
         } else {
-          // 空白处单击：取消选中并退出连线起点
-          if (!连线模式Ref.current) selectNode(null);
+          // 空白处单击：取消选中并退出连线起点（连线模式下也要清掉普通选中）
+          selectNode(null);
           set连线起点(null);
+          // 单次连线：没连成就点空白，也视为本次连线结束
+          if (连线模式 === 'single') on结束连线();
         }
         if (平移.moved) return;
       }
@@ -842,7 +878,11 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { set连线起点(null); set编辑中(null); }
+      if (e.key === 'Escape') {
+        set连线起点(null);
+        set编辑中(null);
+        if (连线中) on结束连线();
+      }
       if ((e.key === 'Delete' || e.key === 'Backspace') && selectedId) {
         const target = e.target as HTMLElement;
         if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') return;
@@ -851,22 +891,31 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [selectedId, removeNode]);
+  }, [selectedId, removeNode, 连线中, on结束连线]);
 
   const 处理球点击 = useCallback((id: string) => {
+    // 点球会打断“空白连击”序列：先点球再点空白不应被 Konva 的全局双击窗口算作新建
+    空白单击Ref.current = null;
+    空白双击Ref.current = false;
     // 刚拖动过：这次 pointerup 触发的 click 只算拖动尾巴，不选中也不弹卡片
     if (刚拖拽过Ref.current) {
       刚拖拽过Ref.current = false;
       return;
     }
-    if (连线模式) {
+    if (连线中) {
+      // 连线模式不保留普通选中，避免结束后旧蓝环残留
+      selectNode(null);
       if (!连线起点) {
         set连线起点(id);
       } else if (连线起点 === id) {
         set连线起点(null);
+        // 单次连线：点同一个球取消，也结束本次连线
+        if (连线模式 === 'single') on结束连线();
       } else {
         addEdge(连线起点, id);
         set连线起点(null);
+        // 单次连线：连完一条就退出；连续连线保持模式，可继续连下一条
+        if (连线模式 === 'single') on结束连线();
       }
     } else {
       selectNode(id);
@@ -877,9 +926,34 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
       卡片悬停Ref.current = null;
       set悬停中(id);
     }
-  }, [连线模式, 连线起点, addEdge, selectNode]);
+  }, [连线模式, 连线中, 连线起点, addEdge, selectNode, on结束连线]);
+
+  /** 空白处单击：只有连续两次都落在空白（且时间/位置接近）才给双击放行 */
+  const 处理舞台单击 = (e: KonvaEventObject<MouseEvent>) => {
+    const stage = e.target.getStage();
+    if (!stage || e.target !== stage) return;
+    const pos = stage.getPointerPosition();
+    if (!pos) return;
+    const now = performance.now();
+    const 上次 = 空白单击Ref.current;
+    const 连击 =
+      !!上次 &&
+      now - 上次.time <= 双击窗口 &&
+      Math.hypot(pos.x - 上次.x, pos.y - 上次.y) <= 8;
+    if (连击) {
+      空白双击Ref.current = true;
+      空白单击Ref.current = null;
+    } else {
+      空白单击Ref.current = { x: pos.x, y: pos.y, time: now };
+      空白双击Ref.current = false;
+    }
+  };
 
   const 处理舞台双击 = (e: KonvaEventObject<MouseEvent>) => {
+    // Konva 的双击窗口跨目标：先点球再点空白也会触发舞台 dblclick，这里必须拦掉
+    if (!空白双击Ref.current) return;
+    空白双击Ref.current = false;
+    空白单击Ref.current = null;
     if (e.target === e.target.getStage()) {
       const pos = e.target.getStage()!.getPointerPosition();
       if (pos) {
@@ -949,7 +1023,9 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
   };
 
   const 处理开始拖拽 = useCallback((id: string) => {
-    if (连线模式 || 编辑中 === id) return;
+    // 连线模式也允许拖动球：只有“按下后几乎没移动”的点击才算连线。
+    // 拖过之后 刚拖拽过Ref 会让随后的 click 直接返回，不会误设连线起点。
+    if (编辑中 === id) return;
     const stage = 舞台引用.current;
     const pos = stage?.getPointerPosition();
     const node = useMindStore.getState().nodes.find((n) => n.id === id);
@@ -978,7 +1054,7 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
       移动过: false,
     };
     set拖拽中(id);
-  }, [连线模式, 编辑中, 转世界坐标]);
+  }, [编辑中, 转世界坐标]);
 
   const 提交编辑 = (id: string, value: string) => {
     updateNode(id, { text: value.trim() || '未命名想法' });
@@ -1067,6 +1143,7 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
         height={舞台尺寸.height}
         onMouseDown={处理舞台按下}
         onTouchStart={处理舞台触摸}
+        onClick={处理舞台单击}
         onDblClick={处理舞台双击}
         onMouseMove={(e) => {
           if (连线起点) {
@@ -1100,11 +1177,14 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
             <BubbleNode
               key={node.id}
               node={node}
-              selected={selectedId === node.id}
+              selected={!连线中 && selectedId === node.id}
               isSource={连线起点 === node.id}
-              connectMode={连线模式}
+              connectMode={连线中}
               editing={编辑中 === node.id}
               hovered={悬停中 === node.id}
+              星体编号文本={星体编号(node.id, nodes.map((n) => n.id))}
+              关联={!连线中 && 关联节点.has(node.id)}
+              弱化={!连线中 && !!焦点 && node.id !== 焦点 && !关联节点.has(node.id)}
               新创建={新生节点.has(node.id)}
               舞台尺寸={舞台尺寸}
               registerHandle={注册球把手}
@@ -1176,7 +1256,7 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
               <span className="bubble-card-title">{悬停节点.text || '未命名想法'}</span>
             </div>
             <div className="bubble-card-sub">
-              {悬停节点.kind === 'ai' ? 'AI 生成的想法' : '我的想法'}
+              {悬停节点.kind === 'core' ? '主思想球' : 悬停节点.kind === 'ai' ? 'AI 生成的想法' : '我的想法'}
             </div>
           </div>
           <div className="bubble-card-divider" />
@@ -1233,9 +1313,11 @@ const IdeaCanvas = forwardRef<IdeaCanvasHandle, Props>(function IdeaCanvas(
       </div>
 
       <div className="canvas-hint">
-        {连线模式
-          ? '连线模式：依次点击两个想法球建立关系 · Esc 退出'
-          : '滚轮缩放 · 拖空白平移 · 双击空白新增 · 双击球改名 · 拖球移动'}
+        {连线模式 === 'single'
+          ? '单次连线：点两个球建立一条关系后自动退出 · Esc 取消'
+          : 连线模式 === 'continuous'
+            ? '连续连线：点两个球建立关系，可继续连下一条 · Esc 退出'
+            : '滚轮缩放 · 拖空白平移 · 双击空白新增 · 双击球改名 · 拖球移动'}
       </div>
     </div>
   );

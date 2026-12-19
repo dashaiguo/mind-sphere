@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { nanoid } from 'nanoid';
 import type { IdeaNode, IdeaEdge, AIConfig, ChatMessage } from '../types';
-import { MAX_RADIUS, MIN_RADIUS, PALETTE, 兼容配色, 是完整色值 } from '../types';
+import { MAX_RADIUS, MIN_RADIUS, PALETTE, 核心球色, 兼容配色, 是完整色值 } from '../types';
 import { 读取本地画布, 写入本地画布 } from '../services/storage';
 
 /** 明暗主题：只影响界面与球内文字，不影响球体本身 */
@@ -57,6 +57,50 @@ export function 约束到画布(x: number, y: number, radius: number): { x: numb
         ? (画布世界.top + 画布世界.bottom) / 2
         : Math.min(画布世界.bottom - 边, Math.max(画布世界.top + 边, y)),
   };
+}
+
+/** 主思想球半径：比普通球略大，但不夸张 */
+const 主思想球半径 = 72;
+
+/** 创建一颗全新的主思想球，落在当前画布世界中心 */
+function 创建主思想球(): IdeaNode {
+  const 中心 = 约束到画布(
+    (画布世界.left + 画布世界.right) / 2,
+    (画布世界.top + 画布世界.bottom) / 2,
+    主思想球半径
+  );
+  return {
+    id: nanoid(6),
+    text: '主思想',
+    x: 中心.x,
+    y: 中心.y,
+    radius: 主思想球半径,
+    color: 核心球色,
+    kind: 'core',
+    keywords: ['主思想'],
+    keywordsFor: '主思想',
+  };
+}
+
+/**
+ * 保证节点列表中始终有且仅有一颗主思想球。
+ * - 没有 core：把第一个节点标记为 core；列表为空则新建一颗。
+ * - 多颗 core：保留第一颗，其余降级为普通想法。
+ */
+function 确保唯一主思想球(nodes: IdeaNode[]): IdeaNode[] {
+  if (nodes.length === 0) return [创建主思想球()];
+  if (!nodes.some((n) => n.kind === 'core')) {
+    return nodes.map((n, i) =>
+      i === 0 ? { ...n, kind: 'core' as const, color: 核心球色 } : n
+    );
+  }
+  let 已保留 = false;
+  return nodes.map((n) => {
+    if (n.kind !== 'core') return n;
+    if (已保留) return { ...n, kind: 'idea' as const };
+    已保留 = true;
+    return { ...n, color: 核心球色 };
+  });
 }
 
 // 默认使用 OpenRouter 上的免费 DeepSeek 模型（OpenAI 兼容、支持浏览器直连、免费额度按限流计）
@@ -115,11 +159,12 @@ const START_EDGES: IdeaEdge[] = [
   { id: nanoid(6), from: START_NODES[0].id, to: START_NODES[2].id, label: '衍生' },
 ];
 
-// 启动时优先恢复上次保存在本地的画布
+// 启动时优先恢复上次保存在本地的画布；无论何种状态都保证唯一主思想球
 const 已存画布 = 读取本地画布();
+const 初始节点 = 确保唯一主思想球(已存画布?.nodes ?? START_NODES);
 
 export const useMindStore = create<MindState>((set, get) => ({
-  nodes: 已存画布?.nodes ?? START_NODES,
+  nodes: 初始节点,
   edges: 已存画布?.edges ?? START_EDGES,
   selectedId: null,
   config: loadConfig(),
@@ -155,7 +200,8 @@ export const useMindStore = create<MindState>((set, get) => ({
       color: 是完整色值(partial?.color)
         ? 兼容配色(partial.color)
         : PALETTE[count % PALETTE.length],
-      kind: partial?.kind ?? 'idea',
+      // 主思想球只能由 clearCanvas 创建，普通新增不会被标记为 core
+      kind: partial?.kind === 'ai' ? 'ai' : 'idea',
     };
     set((s) => ({ nodes: [...s.nodes, node], selectedId: id }));
     return id;
@@ -163,19 +209,33 @@ export const useMindStore = create<MindState>((set, get) => ({
 
   updateNode: (id, patch) =>
     set((s) => ({
-      nodes: s.nodes.map((n) =>
-        n.id === id
-          ? { ...n, ...patch, ...(patch.radius !== undefined ? { radius: 规范半径(patch.radius) } : {}) }
-          : n
-      ),
+      nodes: s.nodes.map((n) => {
+        if (n.id !== id) return n;
+        // 主思想球角色与专属配色不可被编辑接口改写，也不能把普通球改成 core
+        const 保护字段 =
+          n.kind === 'core'
+            ? { kind: 'core' as const, color: 核心球色 }
+            : patch.kind === 'core'
+              ? { kind: n.kind }
+              : {};
+        return {
+          ...n,
+          ...patch,
+          ...保护字段,
+          ...(patch.radius !== undefined ? { radius: 规范半径(patch.radius) } : {}),
+        };
+      }),
     })),
 
-  removeNode: (id) =>
+  removeNode: (id) => {
+    const target = get().nodes.find((n) => n.id === id);
+    if (!target || target.kind === 'core') return;
     set((s) => ({
       nodes: s.nodes.filter((n) => n.id !== id),
       edges: s.edges.filter((e) => e.from !== id && e.to !== id),
       selectedId: s.selectedId === id ? null : s.selectedId,
-    })),
+    }));
+  },
 
   moveNode: (id, x, y) =>
     set((s) => ({ nodes: s.nodes.map((n) => (n.id === id ? { ...n, x, y } : n)) })),
@@ -185,18 +245,22 @@ export const useMindStore = create<MindState>((set, get) => ({
       nodes: s.nodes.map((n) => (updates[n.id] ? { ...n, ...updates[n.id] } : n)),
     })),
 
-  importCanvas: (nodes, edges) =>
+  importCanvas: (nodes, edges) => {
+    // 先把导入节点夹回当前可视画布，再从 store 层保证唯一主思想球
+    const 归位节点 = nodes.map((n) => {
+      const p = 约束到画布(n.x, n.y, n.radius);
+      return p.x === n.x && p.y === n.y ? n : { ...n, x: p.x, y: p.y };
+    });
+    const 规整节点 = 确保唯一主思想球(归位节点);
+    const 有效id = new Set(规整节点.map((n) => n.id));
     set({
-      // 导入/恢复的球一律收进当前画布纸面内，避免落在画布外看不见
-      nodes: nodes.map((n) => {
-        const p = 约束到画布(n.x, n.y, n.radius);
-        return p.x === n.x && p.y === n.y ? n : { ...n, x: p.x, y: p.y };
-      }),
-      edges,
+      nodes: 规整节点,
+      edges: edges.filter((e) => 有效id.has(e.from) && 有效id.has(e.to)),
       selectedId: null,
-    }),
+    });
+  },
 
-  clearCanvas: () => set({ nodes: [], edges: [], selectedId: null }),
+  clearCanvas: () => set({ nodes: [创建主思想球()], edges: [], selectedId: null }),
 
   selectNode: (id) => set({ selectedId: id }),
 

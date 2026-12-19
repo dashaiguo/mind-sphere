@@ -48,7 +48,7 @@ function 规范化节点(raw: unknown): IdeaNode[] {
         ? Math.min(MAX_RADIUS, Math.max(MIN_RADIUS, radius))
         : 44,
       color,
-      kind: o.kind === 'ai' ? 'ai' : 'idea',
+      kind: o.kind === 'core' ? 'core' : o.kind === 'ai' ? 'ai' : 'idea',
       ...(关键词.length > 0
         ? {
             keywords: 关键词,
